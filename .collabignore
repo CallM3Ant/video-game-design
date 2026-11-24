@@ -1,0 +1,20 @@
+# C++ build output folders
+cpp/build/
+cpp/bin/
+cpp/obj/
+
+# Common CMake build output
+cpp/cmake-build-debug/
+cpp/cmake-build-release/
+
+# macOS generated files
+*.metallib
+
+# Temporary files
+*.tmp
+*.swp
+*~
+godot-cpp/bin/
+godot-cpp/build/
+godot-cpp/cmake-build-debug/
+godot-cpp/cmake-build-release/

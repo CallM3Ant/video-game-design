@@ -1,5 +1,4 @@
 extends Node
-
 @export var world_scene: PackedScene
 
 
