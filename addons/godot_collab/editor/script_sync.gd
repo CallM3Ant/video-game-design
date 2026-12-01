@@ -13,11 +13,14 @@ const Log := preload("res://addons/godot_collab/core/log.gd")
 const Util := preload("res://addons/godot_collab/core/util.gd")
 const OT := preload("res://addons/godot_collab/core/ot.gd")
 const OTClient := preload("res://addons/godot_collab/core/ot_client.gd")
+const Diff3 := preload("res://addons/godot_collab/core/diff3.gd")
 
 signal text_applied(path: String)
 
 const MAX_LIVE_CHARS := 600000
 const DISK_WRITE_DELAY_MS := 800
+const EDITOR_MISSING_GRACE_MS := 2000
+const USER_INPUT_INTENT_TIMEOUT_MS := 300
 const CURSOR_SEND_MS := 120
 const CURSOR_EXPIRE_MS := 5000
 
@@ -86,7 +89,14 @@ class STracker:
 	var external := false
 	var seen_version := -1
 	var cb_text: Callable
+	var cb_gui_input: Callable
+	var user_input_pending := false
+	var user_input_ms := 0
+	var user_edit_since_sync := false
+	var suppress_local_changes := false
+	var pending_send_causes := PackedStringArray()
 	var opened_ms := 0
+	var missing_since_ms := 0
 	var overlay: CursorOverlay
 
 
@@ -131,6 +141,8 @@ func is_live(path: String) -> bool:
 func is_open(path: String) -> bool:
 	if trackers.has(path):
 		return true
+	if env != null and env.has_method("is_script_open") and env.call("is_script_open", path):
+		return true
 	for e in env.script_editors():
 		if e.path == path:
 			return true
@@ -152,7 +164,7 @@ func session_started() -> void:
 	for path in trackers:
 		var tr: STracker = trackers[path]
 		if _online() and not tr.ready and tr.opened_ms == 0:
-			_send_open(tr)
+			_send_open(tr, "session-start")
 
 
 func session_lost() -> void:
@@ -166,7 +178,7 @@ func session_resumed() -> void:
 	for path in trackers:
 		var tr: STracker = trackers[path]
 		_flush_pending_local(tr)
-		_send_open(tr)
+		_send_open(tr, "session-resume")
 
 
 ## Drops session-owned tabs cleanly before switching to a different collaboration session.
@@ -178,7 +190,7 @@ func reset_session_trackers() -> void:
 			_drop(String(path), false)
 
 
-func _send_open(tr: STracker) -> void:
+func _send_open(tr: STracker, reason: String = "open") -> void:
 	var msg := {"t": "tx_open", "path": tr.path}
 	if tr.client != null and not tr.client.epoch.is_empty() and tr.synced_once:
 		msg["epoch"] = tr.client.epoch
@@ -188,7 +200,16 @@ func _send_open(tr: STracker) -> void:
 		msg["text"] = Util.norm_text(tr.code.text)
 	tr.ready = false
 	tr.opened_ms = Util.now_ms()
-	session.send(msg)
+	print("[Collab TX][scripts] tx_open path=%s reason=%s host=%s resume=%s rev=%s text_chars=%d" % [
+		tr.path,
+		reason,
+		str(session.is_host),
+		str(msg.has("epoch")),
+		str(msg.get("rev", "?")),
+		String(msg.get("text", "")).length(),
+	])
+	var sent: bool = session.send(msg)
+	print("[Collab TX][scripts] tx_open-result path=%s accepted=%s" % [tr.path, str(sent)])
 
 
 # --- editors <-> trackers ---------------------------------------------------------------------------------------
@@ -216,8 +237,22 @@ func _scan_editors(force: bool = false) -> void:
 		var tr: STracker = trackers[path]
 		if tr.external:
 			continue
-		if not live.has(path) or tr.code != live[path] or not is_instance_valid(tr.code):
+		if not is_instance_valid(tr.code):
 			_drop(path, true)
+		elif not live.has(path) or tr.code != live[path]:
+			if tr.missing_since_ms == 0:
+				tr.missing_since_ms = now
+				print("[Collab DBG][scripts] tracker-mismatch path=%s old_code=%s new_code=%s visible=%s grace_ms=%d" % [
+					path,
+					str(tr.code.get_instance_id()) if is_instance_valid(tr.code) else "invalid",
+					str(live[path].get_instance_id()) if live.has(path) and is_instance_valid(live[path]) else "none",
+					str(live.has(path)),
+					EDITOR_MISSING_GRACE_MS,
+				])
+			elif now - tr.missing_since_ms >= EDITOR_MISSING_GRACE_MS:
+				_drop(path, true)
+		else:
+			tr.missing_since_ms = 0
 	if not _online():
 		return
 	for path in live:
@@ -261,10 +296,26 @@ func _start(path: String, code: CodeEdit, external: bool) -> void:
 	var me := tr
 	tr.client.send_op.connect(func(rev: int, op: RefCounted, cseq: int):
 		_ops_sent += 1
-		session.send({"t": "tx_op", "path": me.path, "rev": rev, "op": op.to_array(), "cseq": cseq, "cid": me.client.cid, "epoch": me.client.epoch}))
+		var causes := ", ".join(me.pending_send_causes)
+		me.pending_send_causes.clear()
+		if causes.is_empty():
+			causes = "ack-or-resend"
+		var encoded: Array = op.to_array()
+		print("[Collab TX][scripts] tx_op path=%s source=%s rev=%d cseq=%d cid=%s op={%s}" % [
+			me.path, causes, rev, cseq, me.client.cid, _op_shape(encoded),
+		])
+		var sent: bool = session.send({"t": "tx_op", "path": me.path, "rev": rev, "op": encoded, "cseq": cseq, "cid": me.client.cid, "epoch": me.client.epoch})
+		print("[Collab TX][scripts] tx_op-result path=%s cseq=%d cid=%s accepted=%s" % [
+			me.path, cseq, me.client.cid, str(sent),
+		])
+		if not sent:
+			Log.warn("text", "%s: live edit send is pending until the connection resumes" % me.path))
 	tr.cb_text = _on_text_changed.bind(tr)
 	if not code.text_changed.is_connected(tr.cb_text):
 		code.text_changed.connect(tr.cb_text)
+	tr.cb_gui_input = _on_gui_input.bind(tr)
+	if not code.gui_input.is_connected(tr.cb_gui_input):
+		code.gui_input.connect(tr.cb_gui_input)
 	tr.overlay = CursorOverlay.new()
 	tr.overlay.code = code
 	tr.overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
@@ -273,8 +324,11 @@ func _start(path: String, code: CodeEdit, external: bool) -> void:
 	code.add_child(tr.overlay)
 	trackers[path] = tr
 	Log.info("text", "Live editing %s" % path)
+	print("[Collab DBG][scripts] tracker-start path=%s code=%s external=%s local_chars=%d cid=%s" % [
+		path, str(code.get_instance_id()), str(external), tr.known.length(), tr.client.cid,
+	])
 	if _online():
-		_send_open(tr)
+		_send_open(tr, "tracker-start")
 
 
 func _drop(path: String, notify: bool) -> void:
@@ -282,22 +336,44 @@ func _drop(path: String, notify: bool) -> void:
 	trackers.erase(path)
 	if tr == null:
 		return
+	print("[Collab DBG][scripts] tracker-stop path=%s code=%s notify=%s ready=%s cid=%s" % [
+		path,
+		str(tr.code.get_instance_id()) if is_instance_valid(tr.code) else "invalid",
+		str(notify),
+		str(tr.ready),
+		String(tr.client.cid) if tr.client != null else "none",
+	])
 	if is_instance_valid(tr.code) and tr.code.text_changed.is_connected(tr.cb_text):
 		tr.code.text_changed.disconnect(tr.cb_text)
+	if is_instance_valid(tr.code) and tr.code.gui_input.is_connected(tr.cb_gui_input):
+		tr.code.gui_input.disconnect(tr.cb_gui_input)
 	if is_instance_valid(tr.overlay):
 		tr.overlay.queue_free()
 	if _active_cursor_path == path:
 		_active_cursor_path = ""
 	_remote_cursors.erase(path)
 	if notify and _online():
-		session.send({"t": "tx_close", "path": path})
+		var sent: bool = session.send({"t": "tx_close", "path": path})
+		print("[Collab TX][scripts] tx_close path=%s accepted=%s" % [path, str(sent)])
 	Log.info("text", "Stopped live editing %s" % path)
 
 
 # --- local edits ----------------------------------------------------------------------------------------------------
 
 func _on_text_changed(tr: STracker) -> void:
+	if tr.suppress_local_changes:
+		return
+	if tr.user_input_pending:
+		tr.user_edit_since_sync = true
+		tr.user_input_pending = false
+		tr.user_input_ms = 0
 	_flush_local(tr)
+
+
+func _on_gui_input(event: InputEvent, tr: STracker) -> void:
+	if event is InputEventKey and (event as InputEventKey).pressed:
+		tr.user_input_pending = true
+		tr.user_input_ms = Util.now_ms()
 
 
 func _flush_pending_local(_tr: STracker) -> void:
@@ -309,29 +385,116 @@ func _flush_local(tr: STracker) -> void:
 	if not tr.ready or not is_instance_valid(tr.code):
 		return
 	var v := tr.code.get_version()
+	if tr.user_input_pending:
+		if v != tr.seen_version:
+			tr.user_edit_since_sync = true
+		tr.user_input_pending = false
+		tr.user_input_ms = 0
 	if v == tr.seen_version:
 		return
 	tr.seen_version = v
 	var now_text := Util.norm_text(tr.code.text)
 	if now_text == tr.known:
+		tr.user_edit_since_sync = false
+		return
+	if _is_stale_saved_snapshot(tr, now_text, tr.known):
+		print("[Collab RX][scripts] blocked stale disk reload path=%s chars=%d live_chars=%d" % [
+			tr.path, now_text.length(), tr.known.length(),
+		])
+		_set_text_keep_view(tr, tr.known)
 		return
 	var cursor := _lc_to_offset(now_text, tr.code.get_caret_line(), tr.code.get_caret_column())
 	var op: RefCounted = OT.diff(tr.known, now_text, cursor)
 	tr.known = now_text
+	_queue_local_op(tr, op, "keyboard-edit" if tr.user_edit_since_sync else "editor-buffer-change")
+	tr.user_edit_since_sync = false
+
+
+func _queue_local_op(tr: STracker, op: RefCounted, source: String) -> void:
+	var disposition := "send-now"
+	if tr.client.outstanding != null:
+		disposition = "buffer" if tr.client.buffer == null else "compose-buffer"
+	tr.pending_send_causes.append(source)
+	print("[Collab TX][scripts] op-decision path=%s source=%s disposition=%s rev=%d next_cseq=%d cid=%s op={%s}" % [
+		tr.path,
+		source,
+		disposition,
+		tr.client.rev,
+		tr.client.cseq + 1,
+		tr.client.cid,
+		_op_shape(op.to_array()),
+	])
 	tr.client.apply_client(op)
+
+
+func _op_shape(encoded: Variant) -> String:
+	if not encoded is Array:
+		return "invalid"
+	var retained := 0
+	var deleted := 0
+	var inserted := 0
+	var other := 0
+	for part in encoded:
+		if typeof(part) == TYPE_INT or typeof(part) == TYPE_FLOAT:
+			var amount := int(part)
+			if amount > 0:
+				retained += amount
+			else:
+				deleted += -amount
+		elif typeof(part) == TYPE_STRING:
+			inserted += String(part).length()
+		else:
+			other += 1
+	return "retain=%d delete=%d insert=%d parts=%d other=%d" % [
+		retained, deleted, inserted, encoded.size(), other,
+	]
+
+
+func _is_stale_saved_snapshot(tr: STracker, candidate: String, live_text: String) -> bool:
+	if tr.user_edit_since_sync or candidate == live_text:
+		return false
+	var abs_path := Util.rel_to_abs(Util.res_to_rel(tr.path))
+	if not FileAccess.file_exists(abs_path):
+		return false
+	return candidate == Util.norm_text(Util.read_text(abs_path))
 
 
 # --- messages from the host ---------------------------------------------------------------------------------------------
 
 func on_message(m: Dictionary) -> void:
-	if String(m.get("t", "")) == "tx_cursor":
+	var message_type := String(m.get("t", ""))
+	if message_type == "tx_cursor":
 		_on_remote_cursor(m)
 		return
 	var path := String(m.get("path", ""))
 	var tr: STracker = trackers.get(path)
 	if tr == null or not is_instance_valid(tr.code):
+		print("[Collab RX][scripts] dropped type=%s path=%s tracker=%s" % [
+			message_type, path, str(tr != null),
+		])
 		return
-	match String(m.get("t", "")):
+	if message_type == "tx_state":
+		print("[Collab RX][scripts] state path=%s rev=%s text_chars=%d local_chars=%d missing=%s synced_once=%s" % [
+			path,
+			str(m.get("rev", "?")),
+			String(m.get("text", "")).length(),
+			tr.code.text.length(),
+			str(m.get("missing", false)),
+			str(tr.synced_once),
+		])
+	elif message_type == "tx_op":
+		print("[Collab RX][scripts] op path=%s by=%s rev=%s cseq=%s cid=%s own=%s local_chars=%d known_chars=%d op={%s}" % [
+			path,
+			String(m.get("by", "")),
+			str(m.get("rev", "?")),
+			str(m.get("cseq", "?")),
+			String(m.get("cid", "")),
+			str(tr.client.is_own(String(m.get("by", "")), session.my_uid, String(m.get("cid", "")), int(m.get("cseq", 0)))),
+			tr.code.text.length(),
+			tr.known.length(),
+			_op_shape(m.get("op", [])),
+		])
+	match message_type:
 		"tx_state":
 			_on_state(tr, m)
 		"tx_op":
@@ -355,7 +518,7 @@ func _resync(tr: STracker, why: String) -> void:
 	Log.warn("text", "%s: re-syncing the whole file (%s)" % [tr.path, why])
 	tr.client.reset(0, "")
 	tr.synced_once = false if why == "epoch" else tr.synced_once
-	_send_open(tr)
+	_send_open(tr, "resync:" + why)
 
 
 func _on_state(tr: STracker, m: Dictionary) -> void:
@@ -363,6 +526,9 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 	var since: Variant = m.get("since")
 	var epoch := String(m.get("epoch", ""))
 	if since is Array and tr.client.epoch == epoch and int(m.get("from_rev", -1)) == tr.client.rev:
+		print("[Collab RX][scripts] state-decision path=%s decision=resume from_rev=%d missed_ops=%d local_chars=%d known_chars=%d user_edit=%s" % [
+			tr.path, tr.client.rev, since.size(), tr.code.text.length(), tr.known.length(), str(tr.user_edit_since_sync),
+		])
 		tr.ready = true
 		_catch_up_local(tr)
 		var me := String(session.my_uid)
@@ -376,6 +542,14 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 					_resync(tr, "replay did not line up")
 					return
 				_apply_to_editor(tr, lop)
+		if tr.client.has_pending():
+			tr.pending_send_causes.append("resume-resend")
+			print("[Collab TX][scripts] resend-pending path=%s cseq=%d cid=%s op={%s}" % [
+				tr.path,
+				tr.client.outstanding_cseq,
+				tr.client.cid,
+				_op_shape(tr.client.outstanding.to_array()),
+			])
 		tr.client.resend()
 		Log.info("text", "%s: resumed (%d missed operation(s) replayed)" % [tr.path, since.size()])
 		return
@@ -384,32 +558,68 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 	var local := Util.norm_text(tr.code.text)
 	tr.ready = true
 	var rel := Util.res_to_rel(tr.path)
+	var disk_path := Util.rel_to_abs(rel)
+	var disk_exists := FileAccess.file_exists(disk_path)
+	var disk_text := Util.norm_text(Util.read_text(disk_path))
+	print("[Collab RX][scripts] state-compare path=%s rev=%s local_chars=%d host_chars=%d disk_chars=%d local_eq_host=%s local_eq_disk=%s synced_once=%s user_edit=%s missing=%s" % [
+		tr.path,
+		str(m.get("rev", "?")),
+		local.length(),
+		doc_text.length(),
+		disk_text.length(),
+		str(local == doc_text),
+		str(disk_exists and local == disk_text),
+		str(tr.synced_once),
+		str(tr.user_edit_since_sync),
+		str(m.get("missing", false)),
+	])
 	if local == doc_text:
+		print("[Collab RX][scripts] state-decision path=%s decision=already-equal" % tr.path)
 		tr.known = doc_text
 	elif bool(m.get("missing", false)) and doc_text.is_empty():
 		# The host has no such file yet: what we have becomes the document.
+		print("[Collab RX][scripts] state-decision path=%s decision=share-new-file local_chars=%d" % [tr.path, local.length()])
 		tr.known = doc_text
-		_share(tr, doc_text, local)
+		_share(tr, doc_text, local, "new-file")
 		Log.info("text", "%s: shared as a new file" % tr.path)
+	elif tr.synced_once and _is_stale_saved_snapshot(tr, local, doc_text):
+		print("[Collab RX][scripts] state-decision path=%s decision=discard-stale-disk-snapshot" % tr.path)
+		tr.known = doc_text
+		_set_text_keep_view(tr, doc_text)
+		Log.info("text", "%s: ignored a stale saved-file snapshot during resync" % tr.path)
 	elif tr.synced_once:
 		# We were typing while apart: merge our buffer with the host's text.
+		print("[Collab RX][scripts] state-decision path=%s decision=merge-offline-buffer" % tr.path)
 		var merged := OT.merge3(tr.known, local, doc_text)
 		tr.known = doc_text
 		_set_text_keep_view(tr, merged)
-		_share(tr, doc_text, merged)
+		_share(tr, doc_text, merged, "offline-merge")
 		Log.info("text", "%s: merged your offline typing with the host's text" % tr.path)
 	else:
-		# First sync of this tab: the host's text wins; an unsaved difference is backed up.
-		var disk := Util.norm_text(Util.read_text(Util.rel_to_abs(rel)))
-		if local != disk and local != doc_text:
-			var saved := Util.backup_text(rel, local)
-			if not saved.is_empty():
-				Log.warn("text", "%s: your unsaved buffer differed from the host's text; it was replaced. Backup: %s" % [tr.path, saved])
-				session.notice.emit("%s: your unsaved text differed from the host's and was replaced. Backup: %s" % [tr.path.get_file(), saved.get_file()], 1)
-		tr.known = doc_text
-		_set_text_keep_view(tr, doc_text)
-		Log.info("text", "%s: loaded the live text from the host (%d chars)" % [tr.path, doc_text.length()])
+		# A tracker can be recreated when Godot changes editor tabs. Treat the local
+		# saved file as the common base so unsaved edits are not discarded just
+		# because this tab is establishing a fresh live document.
+		if disk_exists and local != disk_text and local != doc_text:
+			print("[Collab RX][scripts] state-decision path=%s decision=merge-first-sync local_chars=%d host_chars=%d disk_chars=%d" % [
+				tr.path, local.length(), doc_text.length(), disk_text.length(),
+			])
+			var result := Diff3.merge(disk_text, local, doc_text, "local unsaved", "live session")
+			var merged := String(result.text)
+			if not bool(result.clean):
+				var saved := Util.backup_text(rel, doc_text)
+				Log.warn("text", "%s: overlapping first-sync edits were kept as conflict markers%s" % [tr.path, "; live version backup: " + saved if not saved.is_empty() else ""])
+				session.notice.emit("%s has overlapping unsaved edits. Both versions were kept as conflict markers%s." % [tr.path.get_file(), " (live version backed up)" if not saved.is_empty() else ""], 1)
+			tr.known = doc_text
+			_set_text_keep_view(tr, merged)
+			_share(tr, doc_text, merged, "first-sync-merge")
+			Log.info("text", "%s: merged unsaved buffer with live text using the saved file as base" % tr.path)
+		else:
+			print("[Collab RX][scripts] state-decision path=%s decision=load-host-text" % tr.path)
+			tr.known = doc_text
+			_set_text_keep_view(tr, doc_text)
+			Log.info("text", "%s: loaded the live text from the host (%d chars)" % [tr.path, doc_text.length()])
 	tr.synced_once = true
+	tr.user_edit_since_sync = false
 	tr.seen_version = -1
 	text_applied.emit(tr.path)
 
@@ -418,29 +628,42 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 func _catch_up_local(tr: STracker) -> void:
 	var now_text := Util.norm_text(tr.code.text)
 	if now_text != tr.known:
-		var op: RefCounted = OT.diff(tr.known, now_text)
-		tr.known = now_text
-		tr.client.apply_client(op)
+		if _is_stale_saved_snapshot(tr, now_text, tr.known):
+			print("[Collab RX][scripts] blocked stale disk reload during resume path=%s chars=%d live_chars=%d" % [
+				tr.path, now_text.length(), tr.known.length(),
+			])
+			_set_text_keep_view(tr, tr.known)
+		else:
+			var op: RefCounted = OT.diff(tr.known, now_text)
+			tr.known = now_text
+			_queue_local_op(tr, op, "resume-local-diff")
+			tr.user_edit_since_sync = false
+	else:
+		tr.user_edit_since_sync = false
 	tr.seen_version = -1
 
 
 ## The editor shows `local` while the document is `doc_text`: send the difference as our edit.
-func _share(tr: STracker, doc_text: String, local: String) -> void:
+func _share(tr: STracker, doc_text: String, local: String, reason: String) -> void:
 	tr.known = local
 	if local != doc_text:
-		tr.client.apply_client(OT.diff(doc_text, local))
+		_queue_local_op(tr, OT.diff(doc_text, local), reason)
+	tr.user_edit_since_sync = false
 
 
 func _set_text_keep_view(tr: STracker, text: String) -> void:
 	var line := tr.code.get_caret_line()
 	var col := tr.code.get_caret_column()
 	var scroll := tr.code.scroll_vertical
+	var was_suppressed := tr.suppress_local_changes
+	tr.suppress_local_changes = true
 	tr.code.text = text
 	tr.code.clear_undo_history()
 	tr.code.set_caret_line(mini(line, tr.code.get_line_count() - 1), false)
 	tr.code.set_caret_column(col, false)
 	tr.code.scroll_vertical = scroll
 	tr.seen_version = tr.code.get_version()
+	tr.suppress_local_changes = was_suppressed
 
 
 ## Applies `op` (relative to tr.known) to the CodeEdit with minimal edits so carets stay in place.
@@ -450,6 +673,9 @@ func _apply_to_editor(tr: STracker, op: RefCounted) -> void:
 	if new_text == null:
 		_resync(tr, "operation did not fit the text")
 		return
+	print("[Collab RX][scripts] apply path=%s before_chars=%d after_chars=%d op={%s}" % [
+		tr.path, old.length(), String(new_text).length(), _op_shape(op.to_array()),
+	])
 	var edits := []
 	var idx := 0
 	for c in op.ops:
@@ -471,6 +697,8 @@ func _apply_to_editor(tr: STracker, op: RefCounted) -> void:
 		if e[0] < first_off:
 			var cut_end := mini(e[1], first_off)
 			shift += String(e[2]).count("\n") - (old.count("\n", e[0], cut_end) if cut_end > e[0] else 0)
+	var was_suppressed := tr.suppress_local_changes
+	tr.suppress_local_changes = true
 	tr.code.begin_complex_operation()
 	for i in range(edits.size() - 1, -1, -1):
 		var e: Array = edits[i]
@@ -481,6 +709,7 @@ func _apply_to_editor(tr: STracker, op: RefCounted) -> void:
 		if not String(e[2]).is_empty():
 			tr.code.insert_text(e[2], a.x, a.y, false, false)
 	tr.code.end_complex_operation()
+	tr.suppress_local_changes = was_suppressed
 	# Godot's own undo must not be able to bring back text that teammates changed.
 	tr.code.clear_undo_history()
 	if shift != 0:
@@ -520,11 +749,14 @@ func process() -> void:
 	_sync_cursors(now)
 	for path in trackers:
 		var tr: STracker = trackers[path]
+		if tr.user_input_pending and now - tr.user_input_ms > USER_INPUT_INTENT_TIMEOUT_MS:
+			tr.user_input_pending = false
+			tr.user_input_ms = 0
 		if is_instance_valid(tr.code) and tr.ready:
 			_flush_local(tr)
 		elif _online() and not tr.ready and tr.opened_ms > 0 and now - tr.opened_ms > 4000:
 			Log.warn("text", "No answer from the host for %s; asking again" % path)
-			_send_open(tr)
+			_send_open(tr, "open-timeout")
 	_flush_disk_writes(now)
 
 

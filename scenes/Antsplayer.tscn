@@ -1,0 +1,194 @@
+[gd_scene format=3 uid="uid://dn2vulsd03x5j"]
+
+[ext_resource type="Script" uid="uid://bqlcs38iapijl" path="res://scenes/JJplayer.gd" id="1_fsxv3"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_0o143"]
+
+[sub_resource type="CapsuleMesh" id="CapsuleMesh_h45xw"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_h45xw"]
+size = Vector3(0.72436523, 0.29492188, 0.8347168)
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_80iay"]
+
+[sub_resource type="Sky" id="Sky_0o143"]
+sky_material = SubResource("ProceduralSkyMaterial_80iay")
+
+[sub_resource type="Environment" id="Environment_h45xw"]
+background_mode = 2
+sky = SubResource("Sky_0o143")
+
+[node name="Node3D" type="Node3D" unique_id=465298927]
+
+[node name="Player" type="CharacterBody3D" parent="." unique_id=1286444400]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
+slide_on_ceiling = false
+wall_min_slide_angle = 0.061086524
+floor_stop_on_slope = false
+floor_block_on_wall = false
+script = ExtResource("1_fsxv3")
+walk_speed = 3.0
+run_speed = 5.5
+ground_acceleration = 24.0
+ground_deceleration = 24.0
+ground_friction = 15.0
+air_acceleration = 16.0
+air_deceleration = 10.0
+air_control = 1.0
+rotation_speed = 5.0
+ground_stick_speed = 2.0
+jump_velocity = 7.4
+jump_buffer_time = 0.23
+terminal_fall_speed = 120.0
+automatic_step_height = 10.0
+step_down_check_extra = 0.5
+minimum_step_height = 0.0
+step_wall_normal_up_limit = 0.8
+maximum_pitch_degrees = 60.0
+minimum_camera_distance = 1.0
+maximum_camera_distance = 25.0
+camera_zoom_step = 0.6
+camera_transition_speed = 4.0
+camera_rotation_smoothing = 15.0
+third_person_shoulder_offset = 0.75
+third_person_camera_height_offset = 0.4
+base_camera_fov = 80.0
+sprint_fov_increase = 15.0
+first_person_hide_visual_distance = 0.5
+first_person_head_bob = 0.2
+third_person_camera_bob = 0.05
+camera_bob_frequency = 2.0
+first_person_camera_roll = 0.004
+third_person_camera_roll = 0.001
+maximum_camera_roll_degrees = 5.0
+camera_landing_dip_strength = 234.0
+camera_landing_dip_limit = 15.0
+camera_landing_damping = 25.0
+visual_body_lean_strength = 50.0
+maximum_visual_lean_degrees = 5.0
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Player" unique_id=1921486621]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
+shape = SubResource("CapsuleShape3D_0o143")
+
+[node name="Visual" type="MeshInstance3D" parent="Player" unique_id=789367027]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
+mesh = SubResource("CapsuleMesh_h45xw")
+
+[node name="Visual" type="MeshInstance3D" parent="Player/Visual" unique_id=1675814463]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0052045584, 0.4677477, -0.30616057)
+mesh = SubResource("BoxMesh_h45xw")
+
+[node name="CameraPivot" type="Node3D" parent="Player" unique_id=877458559]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.6, 0)
+
+[node name="FirstPersonCamera" type="Camera3D" parent="Player/CameraPivot" unique_id=1894053853]
+
+[node name="ThirdPersonArm" type="SpringArm3D" parent="Player/CameraPivot" unique_id=1236560235]
+spring_length = 4.0
+margin = 0.5
+
+[node name="ThirdPersonCamera" type="Camera3D" parent="Player/CameraPivot/ThirdPersonArm" unique_id=1470909851]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4)
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=1317542691]
+transform = Transform3D(0.896824, -0.23132376, -0.37708896, 0.2773541, -0.3700616, 0.8866393, -0.34464687, -0.8997465, -0.26772156, 2.0045166, 9.9813595, 11.438286)
+shadow_enabled = true
+shadow_bias = 0.0
+shadow_opacity = 0.88
+
+[node name="GymContainer" type="CSGCombiner3D" parent="." unique_id=107694946]
+use_collision = true
+
+[node name="PlatformStart" type="CSGBox3D" parent="GymContainer" unique_id=1530569388]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0650482, -0.42705917, -10.837036)
+size = Vector3(33.95218, 1, 40.326904)
+
+[node name="Stair1" type="CSGBox3D" parent="GymContainer" unique_id=1215516795]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.25, -8)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair4" type="CSGBox3D" parent="GymContainer" unique_id=1565809163]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1960578, -6.9969683)
+size = Vector3(4, 0.122558594, 2)
+
+[node name="Stair5" type="CSGBox3D" parent="GymContainer" unique_id=881037018]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.41577387, -9.381466)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair6" type="CSGBox3D" parent="GymContainer" unique_id=1172973680]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.68847895, -11.407266)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair2" type="CSGBox3D" parent="GymContainer" unique_id=329636380]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.31076527, -10.5)
+size = Vector3(4, 1, 2)
+
+[node name="Stair3" type="CSGBox3D" parent="GymContainer" unique_id=889706275]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.44103444, -13)
+size = Vector3(4, 1.5, 2)
+
+[node name="GentleRampTest" type="CSGBox3D" parent="GymContainer" unique_id=573676261]
+transform = Transform3D(0.939693, -0.34202, 0, 0.34202, 0.939693, 0, 0, 0, 1, 0, 1.8, -18)
+size = Vector3(4, 0.5, 6)
+
+[node name="GentleRampTest2" type="CSGBox3D" parent="GymContainer" unique_id=774079090]
+transform = Transform3D(0.77264315, -0.4761588, -0.41987672, 0.5020451, 0.8630952, -0.05494119, 0.3885541, -0.16834709, 0.90591675, 3.0755463, -0.81051797, -5.0961704)
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest4" type="CSGBox3D" parent="GymContainer" unique_id=593461323]
+transform = Transform3D(0.11165118, -0.12767902, -0.98551136, 0.5020451, 0.8630952, -0.054941215, 0.8576047, -0.4886369, 0.16046587, 3.0755463, -0.81051797, -5.0961704)
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest5" type="CSGBox3D" parent="GymContainer" unique_id=962326084]
+transform = Transform3D(0.074751884, 0.01998353, 0.9970021, 0.50204504, 0.8630952, -0.054941215, -0.8616055, 0.50464696, 0.054485545, 3.0755463, -0.81051797, -5.0961704)
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest3" type="CSGBox3D" parent="GymContainer" unique_id=926196713]
+transform = Transform3D(0.6999063, -0.58553207, -0.40900427, 0.5992979, 0.79297715, -0.10968363, 0.3885541, -0.16834709, 0.90591675, 14.087174, -18.05731, 14.56284)
+size = Vector3(8.329102, 46.753418, 13.03418)
+
+[node name="SteepSlideTest" type="CSGBox3D" parent="GymContainer" unique_id=1532030260]
+transform = Transform3D(0.5, -0.866025, 0, 0.866025, 0.5, 0, 0, 0, 1, 0, 4, -26)
+size = Vector3(4, 0.5, 9)
+
+[node name="ParkourPlatform1" type="CSGBox3D" parent="GymContainer" unique_id=1229945544]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 2, -8)
+size = Vector3(3, 0.5, 3)
+
+[node name="ParkourPlatform2" type="CSGBox3D" parent="GymContainer" unique_id=187446526]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 3.5, -13)
+size = Vector3(2.5, 0.5, 2.5)
+
+[node name="ParkourPlatform3" type="CSGBox3D" parent="GymContainer" unique_id=1469800009]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 5, -18)
+size = Vector3(2.5, 0.5, 2.5)
+
+[node name="ParkourPlatform4" type="CSGBox3D" parent="GymContainer" unique_id=1677679562]
+transform = Transform3D(0.866025, 0.5, 0, -0.5, 0.866025, 0, 0, 0, 1, 7, 6.5, -23)
+size = Vector3(2, 0.5, 2)
+
+[node name="ParkourPlatform5" type="CSGBox3D" parent="GymContainer" unique_id=1366947390]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 7.5, -28)
+size = Vector3(3, 0.5, 3)
+
+[node name="CylinderPillar1" type="CSGCylinder3D" parent="GymContainer" unique_id=56837372]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 2, -10)
+radius = 1.0
+height = 4.0
+
+[node name="CylinderPillar2" type="CSGCylinder3D" parent="GymContainer" unique_id=468420283]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 3, -16)
+radius = 1.2
+height = 6.0
+
+[node name="BoxObstacle1" type="CSGBox3D" parent="GymContainer" unique_id=1271173239]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 1, -22)
+size = Vector3(2.5, 2, 2.5)
+
+[node name="NarrowBeam" type="CSGBox3D" parent="GymContainer" unique_id=768502646]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2, 4, -28)
+size = Vector3(1, 0.4, 8)
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="." unique_id=454703433]
+environment = SubResource("Environment_h45xw")

@@ -155,10 +155,15 @@ func _on_undo_version() -> void:
 		_capture_due = true
 
 
-func _in_edited_scene(node: Node) -> bool:
+func _in_edited_scene(node: Variant) -> bool:
+	if not is_instance_valid(node) or not node is Node:
+		return false
 	for path in trackers:
-		var root: Node = trackers[path].root
-		if is_instance_valid(root) and (node == root or root.is_ancestor_of(node)):
+		var tr: Variant = trackers.get(path)
+		if tr == null or not is_instance_valid(tr):
+			continue
+		var root: Variant = tr.root
+		if is_instance_valid(root) and root is Node and (node == root or root.is_ancestor_of(node)):
 			return true
 	return false
 

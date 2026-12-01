@@ -8,6 +8,8 @@ const Util := preload("res://addons/godot_collab/core/util.gd")
 const PORT := 47933
 const SCRIPT := "res://addons/godot_collab/tests/_doc.gd"
 const NEWFILE := "res://addons/godot_collab/tests/_doc_new.gd"
+const FIRST_SYNC := "res://addons/godot_collab/tests/_doc_first_sync.gd"
+const STALE_RELOAD := "res://addons/godot_collab/tests/_doc_stale_reload.gd"
 
 var _failed := 0
 var _checks := 0
@@ -137,13 +139,15 @@ func _run() -> void:
 	await _scenario_live_typing()
 	await _scenario_offline_typing()
 	await _scenario_host_disk()
+	await _scenario_first_sync_preserves_unsaved_delete()
+	await _scenario_stale_disk_reload_is_not_sent()
 	await _scenario_first_sync_and_new_file()
 	for p in _peers:
 		p.sync.teardown()
 		p.session.shutdown()
 		for c in p.codes.values():
 			c.free()
-	for path in [SCRIPT, NEWFILE]:
+	for path in [SCRIPT, NEWFILE, FIRST_SYNC, STALE_RELOAD]:
 		DirAccess.remove_absolute(ProjectSettings.globalize_path(path))
 	if DirAccess.dir_exists_absolute(_tmp_state):
 		_remove_dir(_tmp_state)
@@ -178,6 +182,12 @@ func _scenario_session_tracker_reset() -> void:
 		if connection.get("callable") == new_cb:
 			new_callback_count += 1
 	_expect(code.text_changed.is_connected(new_cb) and new_callback_count == 1, "reopening the same editor tab installs exactly one callback")
+	p.env.editors.clear()
+	p.sync._scan_editors(true)
+	_expect(p.sync.trackers.has(SCRIPT) and p.sync.is_open(SCRIPT), "a transient missing-tab scan keeps the live tracker and protects the file from disk sync")
+	p.env.editors.append({"path": SCRIPT, "code": code})
+	p.sync._scan_editors(true)
+	_expect(p.sync.trackers[SCRIPT].missing_since_ms == 0, "the tracker resumes normally when the editor tab is visible again")
 	p.sync.teardown()
 	p.session.shutdown()
 	code.free()
@@ -286,19 +296,11 @@ func _scenario_first_sync_and_new_file() -> void:
 	# Eve opens a tab whose unsaved buffer differs from both the disk and the host.
 	var abs := ProjectSettings.globalize_path(SCRIPT)
 	var host_text: String = host.session.docs.texts[SCRIPT].text
-	var eve_code := _open_tab(eve, SCRIPT, "extends Node\n# eve's unsaved work\n")
-	var ok: bool = await _pump(func(): return eve.sync.trackers.has(SCRIPT) and eve.sync.trackers[SCRIPT].ready and eve_code.text == host_text)
-	_expect(ok, "the host's text wins on the first sync of a tab")
-	var found := false
-	var backups := _tmp_state.path_join("backups")
-	if DirAccess.dir_exists_absolute(backups):
-		for stamp in DirAccess.get_directories_at(backups):
-			var dir := backups.path_join(stamp).path_join("addons/godot_collab/tests")
-			if DirAccess.dir_exists_absolute(dir):
-				for fl in DirAccess.get_files_at(dir):
-					if fl.begins_with("_doc.gd.buffer") and FileAccess.get_file_as_string(dir.path_join(fl)).contains("eve's unsaved work"):
-						found = true
-	_expect(found, "Eve's unsaved buffer was backed up before being replaced")
+	var eve_code := _open_tab(eve, SCRIPT, host_text + "# eve's unsaved work\n")
+	var ok: bool = await _pump(func(): return eve.sync.trackers.has(SCRIPT) and eve.sync.trackers[SCRIPT].ready and eve_code.text.contains("eve's unsaved work"))
+	_expect(ok, "unsaved edits survive a first sync and are merged into the live document")
+	ok = await _pump(func(): return host.session.docs.texts[SCRIPT].text.contains("eve's unsaved work"))
+	_expect(ok, "first-sync unsaved edits are shared back to the host")
 	# A brand-new file typed in an editor becomes a document on the host.
 	var new_code := _open_tab(eve, NEWFILE, "extends Node\n# brand new\n")
 	await _pump(func(): return eve.sync.trackers.has(NEWFILE) and eve.sync.trackers[NEWFILE].ready)
@@ -308,3 +310,71 @@ func _scenario_first_sync_and_new_file() -> void:
 	_type(new_code, 1, 0, "# more\n")
 	ok = await _pump(func(): return FileAccess.file_exists(ProjectSettings.globalize_path(NEWFILE)) and FileAccess.get_file_as_string(ProjectSettings.globalize_path(NEWFILE)).contains("# more"), 4.0)
 	_expect(ok, "the host writes the new file to disk")
+
+
+func _scenario_first_sync_preserves_unsaved_delete() -> void:
+	var host: Peer = _peers[0]
+	var base := "extends Node\nprint(\"hello\")\n"
+	var abs := ProjectSettings.globalize_path(FIRST_SYNC)
+	var file := FileAccess.open(abs, FileAccess.WRITE)
+	file.store_string(base)
+	file.close()
+
+	var friend := _make_peer("FreshTab", false)
+	await _connect(friend)
+	var local := "extends Node\n# my unsaved edit\n"
+	var code := _open_tab(friend, FIRST_SYNC, local)
+	var ok: bool = await _pump(func(): return friend.sync.trackers.has(FIRST_SYNC) and friend.sync.trackers[FIRST_SYNC].ready and not friend.sync.trackers[FIRST_SYNC].client.has_pending() and code.text == local)
+	_expect(ok, "a stale saved line deleted locally is not reintroduced on first sync")
+	_expect(host.session.docs.texts.has(FIRST_SYNC) and host.session.docs.texts[FIRST_SYNC].text == local, "the live document converges to the merged first-sync buffer")
+	friend.sync.teardown()
+	friend.session.shutdown()
+	code.free()
+	_peers.erase(friend)
+
+
+func _scenario_stale_disk_reload_is_not_sent() -> void:
+	var host: Peer = _peers[0]
+	var base := "extends Node\nprint(\"saved\")\n"
+	var abs := ProjectSettings.globalize_path(STALE_RELOAD)
+	var file := FileAccess.open(abs, FileAccess.WRITE)
+	file.store_string(base)
+	file.close()
+
+	var friend := _make_peer("TabReload", false)
+	await _connect(friend)
+	var code := _open_tab(friend, STALE_RELOAD, base)
+	var ok: bool = await _pump(func():
+		return friend.sync.trackers.has(STALE_RELOAD) and friend.sync.trackers[STALE_RELOAD].ready
+	)
+	_expect(ok, "the script is live before simulating an editor disk reload")
+
+	_type(code, 1, code.get_line(1).length(), "# unsaved live edit\n")
+	var live_text := code.text
+	ok = await _pump(func():
+		return host.session.docs.texts.has(STALE_RELOAD) and host.session.docs.texts[STALE_RELOAD].text == live_text
+	)
+	_expect(ok, "the unsaved live edit reaches the host document")
+	var sent_before_reload: int = friend.sync._ops_sent
+
+	# Simulate Godot restoring the on-disk buffer when focus returns to the script.
+	code.text = base
+	await _settle(100)
+	_expect(code.text == live_text, "a stale disk reload is replaced by the current live buffer")
+	_expect(host.session.docs.texts[STALE_RELOAD].text == live_text, "the stale disk snapshot is not broadcast as a live edit")
+	_expect(friend.sync._ops_sent == sent_before_reload, "blocking the stale snapshot sends no OT operation")
+
+	# An explicit user edit to that same text remains shareable.
+	var key_event := InputEventKey.new()
+	key_event.pressed = true
+	friend.sync._on_gui_input(key_event, friend.sync.trackers[STALE_RELOAD])
+	code.text = base
+	ok = await _pump(func():
+		return host.session.docs.texts[STALE_RELOAD].text == base and not friend.sync.trackers[STALE_RELOAD].client.has_pending()
+	)
+	_expect(ok, "an intentional user edit back to the saved text still syncs")
+
+	friend.sync.teardown()
+	friend.session.shutdown()
+	code.free()
+	_peers.erase(friend)

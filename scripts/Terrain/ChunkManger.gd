@@ -1415,10 +1415,8 @@ func create_stats_display() -> void:
 	stats_label.add_theme_color_override("font_shadow_color", Color.BLACK)
 	stats_label.add_theme_constant_override("shadow_offset_x", 2)
 	stats_label.add_theme_constant_override("shadow_offset_y", 2)
-
 	canvas_layer.add_child(stats_label)
 	update_stats_display()
-
 
 func update_stats_display() -> void:
 

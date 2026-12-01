@@ -1,9 +1,7 @@
-
 extends CanvasLayer
 
 signal terrain_detail_changed(level: int)
 signal atmosphere_quality_changed(level: int)
-
 @export var sun_path: NodePath
 
 var sun: DirectionalLight3D

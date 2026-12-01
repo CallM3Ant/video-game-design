@@ -539,34 +539,75 @@ func local_hash(rel: String) -> String:
 # --- reacting to local changes ---------------------------------------------------------------------------------------
 
 func _on_local_file(rel: String, hash: String) -> void:
+	var text_file := _is_text_path(rel)
+	if text_file:
+		print("[Collab TX][files] change-check rel=%s hash=%s base=%s host=%s online=%s scan_complete=%s plan_running=%s" % [
+			rel,
+			hash,
+			String(base.get(rel, "")),
+			str(session.is_host),
+			str(_online()),
+			str(scan_complete),
+			str(plan_running),
+		])
 	if not _online() or not scan_complete:
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=offline-or-scan-incomplete" % rel)
 		return
 	if plan_running and not session.is_host:
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=client-plan-running" % rel)
 		return
 	var b := String(base.get(rel, ""))
 	if hash == b:
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=matches-base" % rel)
 		return
 	if session.is_host:
 		# The host's own edits are the reference: adopt and announce them.
 		base[rel] = hash
 		_mark_dirty()
 		_remember_after_change(rel, hash)
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=broadcast-file_changed hash=%s" % [rel, hash])
 		session.broadcast({"t": "file_changed", "rel": rel, "hash": hash, "by": session.my_uid}, 1, true)
 		Log.info("files", "Local change to %s announced to everybody" % rel)
 		return
 	if _inflight.get(rel, "") == hash:
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=already-in-flight" % rel)
 		return
 	if conflicts.has(rel):
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=held-conflict" % rel)
 		return
+	if text_file:
+		print("[Collab TX][files] change-decision rel=%s action=push-file base=%s" % [rel, b])
 	_push(rel, hash, b)
 
 
 func _on_local_deleted(rel: String) -> void:
+	var text_file := _is_text_path(rel)
+	if text_file:
+		print("[Collab TX][files] delete-check rel=%s base=%s host=%s busy=%s online=%s scan_complete=%s" % [
+			rel,
+			String(base.get(rel, "")),
+			str(session.is_host),
+			str(_is_busy(rel)),
+			str(_online()),
+			str(scan_complete),
+		])
 	if not _online() or not scan_complete:
+		if text_file:
+			print("[Collab TX][files] delete-decision rel=%s action=skip reason=offline-or-scan-incomplete" % rel)
 		return
 	if _is_busy(rel) or (plan_running and not session.is_host):
+		if text_file:
+			print("[Collab TX][files] delete-decision rel=%s action=skip reason=busy-or-plan-running" % rel)
 		return
 	if not base.has(rel):
+		if text_file:
+			print("[Collab TX][files] delete-decision rel=%s action=skip reason=not-in-base" % rel)
 		return
 	# If a file and its parent folders disappeared before the directory watcher
 	# recorded them, include the highest missing parent in the delete request.
@@ -580,9 +621,13 @@ func _on_local_deleted(rel: String) -> void:
 	if session.is_host:
 		base.erase(rel)
 		_mark_dirty()
+		if text_file:
+			print("[Collab TX][files] delete-decision rel=%s action=broadcast-file_deleted" % rel)
 		session.broadcast({"t": "file_deleted", "rel": rel, "base": "", "by": session.my_uid}, 1)
 		Log.info("files", "Local deletion of %s announced" % rel)
 	else:
+		if text_file:
+			print("[Collab TX][files] delete-decision rel=%s action=request-host-file_delete" % rel)
 		session.send({"t": "file_delete", "rel": rel, "base": String(base.get(rel, ""))})
 		Log.info("files", "Asked the host to delete %s" % rel)
 	if not highest_missing_parent.is_empty():
@@ -644,6 +689,11 @@ func _push(rel: String, hash: String, base_hash: String) -> void:
 		hash = real
 	_inflight[rel] = hash
 	_remember_blob(rel, hash, bytes)
+	if _is_text_path(rel):
+		var count := maxi(1, int(ceil(float(bytes.size()) / CHUNK_BYTES)))
+		print("[Collab TX][files] file_put rel=%s hash=%s base=%s bytes=%d chunks=%d" % [
+			rel, hash, base_hash, bytes.size(), count,
+		])
 	_send_blob("file_put", rel, hash, bytes, {"base": base_hash})
 	Log.info("files", "Sending %s (%s) to the host" % [rel, Util.format_bytes(bytes.size())])
 
@@ -651,6 +701,10 @@ func _push(rel: String, hash: String, base_hash: String) -> void:
 ## Splits a file into chunks and sends them on the low-priority lane. `to_pid` < 0 sends to the host.
 func _send_blob(kind: String, rel: String, hash: String, bytes: PackedByteArray, extra: Dictionary, to_pid: int = -1) -> void:
 	var count := maxi(1, int(ceil(float(bytes.size()) / CHUNK_BYTES)))
+	if _is_text_path(rel):
+		print("[Collab TX][files] blob kind=%s rel=%s hash=%s bytes=%d chunks=%d destination=%s" % [
+			kind, rel, hash, bytes.size(), count, "host" if to_pid < 0 else str(to_pid),
+		])
 	var head := {"t": kind, "rel": rel, "hash": hash, "size": bytes.size(), "count": count}
 	head.merge(extra)
 	_deliver(to_pid, head)
@@ -704,7 +758,16 @@ func _on_blob_complete(head: Dictionary, bytes: PackedByteArray, from_pid: int) 
 
 func on_message(m: Dictionary) -> void:
 	_enter()
-	match String(m.get("t", "")):
+	var message_type := String(m.get("t", ""))
+	var message_rel := String(m.get("rel", ""))
+	if message_type in ["file_manifest", "file_data", "file_changed", "file_deleted", "file_result"]:
+		print("[Collab RX][files] type=%s rel=%s hash=%s busy=%s" % [
+			message_type,
+			message_rel,
+			String(m.get("hash", "")),
+			str(_is_busy(message_rel) if not message_rel.is_empty() else false),
+		])
+	match message_type:
 		"file_manifest":
 			_on_manifest(m)
 		"file_data":
@@ -902,10 +965,15 @@ func _reconcile_manifest_dirs(raw_host_dirs: Variant) -> void:
 
 
 func _on_remote_changed(rel: String, hash: String) -> void:
+	print("[Collab RX][files] remote-change decision rel=%s incoming=%s busy=%s local=%s base=%s" % [
+		rel, hash, str(_is_busy(rel)), local_hash(rel), String(base.get(rel, "")),
+	])
 	if is_ignored(rel) or not scan_complete:
+		print("[Collab RX][files] ignored remote change rel=%s ignored=%s scan_complete=%s" % [rel, str(is_ignored(rel)), str(scan_complete)])
 		return
 	if _is_busy(rel):
 		_was_busy[rel] = {"hash": hash, "deleted": false}
+		print("[Collab RX][files] deferred until editor closes rel=%s hash=%s" % [rel, hash])
 		Log.debug("files", "%s changed on the host but is open here; the live editor handles it" % rel)
 		return
 	var l := local_hash(rel)
@@ -967,6 +1035,9 @@ func _client_receive_file(head: Dictionary, bytes: PackedByteArray) -> void:
 		Log.debug("files", "Ignoring a stale completed transfer of %s" % rel)
 		return
 	var purpose := String(pending.get("purpose", "pull"))
+	print("[Collab RX][files] transfer-complete rel=%s purpose=%s incoming=%s bytes=%d busy=%s" % [
+		rel, purpose, hash, bytes.size(), str(_is_busy(rel)),
+	])
 	if purpose == "conflict":
 		# Only keep the host's version so "Use theirs" / markers can be offered later.
 		_remember_blob(rel, hash, bytes)
@@ -992,12 +1063,18 @@ func _client_receive_file(head: Dictionary, bytes: PackedByteArray) -> void:
 
 func _write_pulled(rel: String, hash: String, bytes: PackedByteArray) -> void:
 	var abs_path := Util.rel_to_abs(rel)
+	var old_hash := local_hash(rel)
+	print("[Collab RX][files] DISK-WRITE begin rel=%s old=%s incoming=%s bytes=%d" % [
+		rel, old_hash, hash, bytes.size(),
+	])
 	if FileAccess.file_exists(abs_path) and local_hash(rel) != hash:
 		Util.backup_project_file(rel, "replaced by the host's version")
 	var err := Util.write_bytes_atomic(abs_path, bytes)
 	if err != OK:
+		print("[Collab RX][files] DISK-WRITE FAILED rel=%s error=%s" % [rel, error_string(err)])
 		Log.error("files", "Could not write %s: %s" % [rel, error_string(err)])
 		return
+	print("[Collab RX][files] DISK-WRITE complete rel=%s hash=%s" % [rel, hash])
 	base[rel] = hash
 	_cache[rel] = {"m": FileAccess.get_modified_time(abs_path), "h": hash, "s": bytes.size()}
 	_remember_blob(rel, hash, bytes)

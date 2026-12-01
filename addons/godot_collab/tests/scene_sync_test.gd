@@ -162,6 +162,7 @@ func _connect(p: Peer, key: String = "k") -> void:
 func _run() -> void:
 	_tmp_state = ProjectSettings.globalize_path("res://").path_join(".godot").path_join("collab_test_state")
 	Util.state_dir_override = _tmp_state
+	await _scenario_freed_root_guard()
 	await _scenario_live_edits()
 	await _scenario_structure()
 	await _scenario_offline_merge()
@@ -187,6 +188,20 @@ func _remove_dir(path: String) -> void:
 	for d in DirAccess.get_directories_at(path):
 		_remove_dir(path.path_join(d))
 	DirAccess.remove_absolute(path)
+
+
+func _scenario_freed_root_guard() -> void:
+	var peer := _make_peer("FreedRoot", false)
+	var tracker = peer.sync._new_tracker(SCENE, peer.root)
+	peer.sync.trackers[SCENE] = tracker
+	peer.root.free()
+	peer.root = null
+	var probe := Node.new()
+	_expect(not peer.sync._in_edited_scene(probe), "a freed tracked root is ignored by tree-change callbacks")
+	probe.free()
+	peer.sync.teardown()
+	peer.session.shutdown()
+	_peers.erase(peer)
 
 
 func _tree_text(p: Peer) -> String:

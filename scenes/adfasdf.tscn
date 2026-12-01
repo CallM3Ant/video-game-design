@@ -1,0 +1,135 @@
+[gd_scene format=3 uid="uid://db87pl4fn7c5e"]
+
+[sub_resource type="CapsuleShape3D" id="CapsuleShape3D_3fx78"]
+
+[sub_resource type="CapsuleMesh" id="CapsuleMesh_egd12"]
+
+[sub_resource type="BoxMesh" id="BoxMesh_fh8e0"]
+size = Vector3(0.72436523, 0.29492188, 0.8347168)
+
+[node name="Adfasdf" type="Node3D" unique_id=374109209]
+
+[node name="GymContainer" type="CSGCombiner3D" parent="." unique_id=1394485420]
+use_collision = true
+
+[node name="PlatformStart" type="CSGBox3D" parent="GymContainer" unique_id=1095651350]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 1.0650482, -0.42705917, -10.837036)
+size = Vector3(33.95218, 1, 40.326904)
+
+[node name="Stair1" type="CSGBox3D" parent="GymContainer" unique_id=780560703]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.25, -8)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair4" type="CSGBox3D" parent="GymContainer" unique_id=492870566]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.1960578, -6.9969683)
+size = Vector3(4, 0.122558594, 2)
+
+[node name="Stair5" type="CSGBox3D" parent="GymContainer" unique_id=1006093762]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.41577387, -9.381466)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair6" type="CSGBox3D" parent="GymContainer" unique_id=1419476016]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.68847895, -11.407266)
+size = Vector3(4, 0.5, 2)
+
+[node name="Stair2" type="CSGBox3D" parent="GymContainer" unique_id=795202913]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.31076527, -10.5)
+size = Vector3(4, 1, 2)
+
+[node name="Stair3" type="CSGBox3D" parent="GymContainer" unique_id=978074175]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0.44103444, -13)
+size = Vector3(4, 1.5, 2)
+
+[node name="GentleRampTest" type="CSGBox3D" parent="GymContainer" unique_id=199425513]
+transform = Transform3D(0.939693, -0.34202, 0, 0.34202, 0.939693, 0, 0, 0, 1, 0, 1.8, -18)
+size = Vector3(4, 0.5, 6)
+
+[node name="GentleRampTest2" type="CSGBox3D" parent="GymContainer" unique_id=251287580]
+transform = Transform3D(0.77264315, -0.4761588, -0.41987672, 0.5020451, 0.8630952, -0.05494119, 0.3885541, -0.16834709, 0.90591675, 3.0755463, -0.81051797, -5.0961704)
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest4" type="CSGBox3D" parent="GymContainer" unique_id=1319872310]
+transform = Transform3D(0.11165118, -0.12767902, -0.98551136, 0.5020451, 0.8630952, -0.054941215, 0.8576047, -0.4886369, 0.16046587, 3.0755463, -0.81051797, -5.0961704)
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest5" type="CSGBox3D" parent="GymContainer" unique_id=918333963]
+transform = Transform3D(0.074751884, 0.01998353, 0.9970021, 0.50204504, 0.8630952, -0.054941215, -0.8616055, 0.50464696, 0.054485545, 3.0755463, -0.81051797, -5.0961704)
+visible = false
+size = Vector3(8.329102, 4.227539, 6)
+
+[node name="GentleRampTest3" type="CSGBox3D" parent="GymContainer" unique_id=2117824436]
+transform = Transform3D(0.6999063, -0.58553207, -0.40900427, 0.5992979, 0.79297715, -0.10968363, 0.3885541, -0.16834709, 0.90591675, 14.087174, -18.05731, 14.56284)
+size = Vector3(8.329102, 46.753418, 13.03418)
+
+[node name="SteepSlideTest" type="CSGBox3D" parent="GymContainer" unique_id=56213420]
+transform = Transform3D(0.5, -0.866025, 0, 0.866025, 0.5, 0, 0, 0, 1, 0, 4, -26)
+size = Vector3(4, 0.5, 9)
+
+[node name="ParkourPlatform1" type="CSGBox3D" parent="GymContainer" unique_id=1059740424]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 2, -8)
+size = Vector3(3, 0.5, 3)
+
+[node name="ParkourPlatform2" type="CSGBox3D" parent="GymContainer" unique_id=1211376590]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 3.5, -13)
+size = Vector3(2.5, 0.5, 2.5)
+
+[node name="ParkourPlatform3" type="CSGBox3D" parent="GymContainer" unique_id=570975596]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 7, 5, -18)
+size = Vector3(2.5, 0.5, 2.5)
+
+[node name="ParkourPlatform4" type="CSGBox3D" parent="GymContainer" unique_id=1250198903]
+transform = Transform3D(0.866025, 0.5, 0, -0.5, 0.866025, 0, 0, 0, 1, 7, 6.5, -23)
+size = Vector3(2, 0.5, 2)
+
+[node name="ParkourPlatform5" type="CSGBox3D" parent="GymContainer" unique_id=2131943007]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 2, 7.5, -28)
+size = Vector3(3, 0.5, 3)
+
+[node name="CylinderPillar1" type="CSGCylinder3D" parent="GymContainer" unique_id=939137911]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 2, -10)
+radius = 1.0
+height = 4.0
+
+[node name="CylinderPillar2" type="CSGCylinder3D" parent="GymContainer" unique_id=54053879]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 3, -16)
+radius = 1.2
+height = 6.0
+
+[node name="BoxObstacle1" type="CSGBox3D" parent="GymContainer" unique_id=1047385493]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -6, 1, -22)
+size = Vector3(2.5, 2, 2.5)
+
+[node name="NarrowBeam" type="CSGBox3D" parent="GymContainer" unique_id=1634039408]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -2, 4, -28)
+size = Vector3(1, 0.4, 8)
+
+[node name="Player" type="CharacterBody3D" parent="." unique_id=1906118890]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1, 0)
+slide_on_ceiling = false
+wall_min_slide_angle = 0.061086524
+floor_stop_on_slope = false
+floor_block_on_wall = false
+
+[node name="CollisionShape3D" type="CollisionShape3D" parent="Player" unique_id=930838463]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
+shape = SubResource("CapsuleShape3D_3fx78")
+
+[node name="Visual" type="MeshInstance3D" parent="Player" unique_id=1919679189]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
+mesh = SubResource("CapsuleMesh_egd12")
+
+[node name="Visual" type="MeshInstance3D" parent="Player/Visual" unique_id=1883096254]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0052045584, 0.4677477, -0.30616057)
+mesh = SubResource("BoxMesh_fh8e0")
+
+[node name="CameraPivot" type="Node3D" parent="Player" unique_id=236902294]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 1.6, 0)
+
+[node name="FirstPersonCamera" type="Camera3D" parent="Player/CameraPivot" unique_id=922224676]
+
+[node name="ThirdPersonArm" type="SpringArm3D" parent="Player/CameraPivot" unique_id=997707533]
+spring_length = 4.0
+margin = 0.5
+
+[node name="ThirdPersonCamera" type="Camera3D" parent="Player/CameraPivot/ThirdPersonArm" unique_id=1310232354]
+transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4)

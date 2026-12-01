@@ -90,6 +90,16 @@ func current_script_path() -> String:
 	return String(script.resource_path) if script != null else ""
 
 
+func is_script_open(res_path: String) -> bool:
+	var se := EditorInterface.get_script_editor()
+	if se == null:
+		return false
+	for script in se.get_open_scripts():
+		if script != null and String(script.resource_path) == res_path:
+			return true
+	return false
+
+
 func _hook_script_editor() -> void:
 	if _hooked:
 		return
@@ -117,3 +127,4 @@ func rescan_project() -> void:
 	var fs := EditorInterface.get_resource_filesystem()
 	if fs != null and not fs.is_scanning():
 		fs.scan()
+		
