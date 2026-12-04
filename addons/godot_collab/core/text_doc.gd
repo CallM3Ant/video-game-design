@@ -14,6 +14,10 @@ var rev := 0
 var history: Array = []
 var history_base := 0
 var watchers := {}       # peer id -> true
+var owner_pid := 0
+var owner_uid := ""
+var control_queue: Array[int] = []
+var comments := {}       # comment id -> wire dictionary
 var last_cseq := {}      # "uid|cid" -> highest cseq applied (drops duplicates after reconnects)
 var missing := false     # created for a file the host does not have yet
 
@@ -45,6 +49,39 @@ func receive(client_rev: int, op: RefCounted, by_uid: String, cseq: int, cid: St
 		history.pop_front()
 		history_base += 1
 	return op
+
+
+func transform_comments(op: RefCounted, old_text: String) -> void:
+	for cid in comments:
+		var comment: Dictionary = comments[cid]
+		var offset := _line_column_to_offset(
+			old_text,
+			int(comment.get("line", 0)),
+			int(comment.get("column", 0))
+		)
+		var position := _offset_to_line_column(text, op.transform_index(offset, true))
+		comment["line"] = position.x
+		comment["column"] = position.y
+
+
+func _line_column_to_offset(source: String, line: int, column: int) -> int:
+	var offset := 0
+	for _i in range(maxi(0, line)):
+		var newline := source.find("\n", offset)
+		if newline < 0:
+			return source.length()
+		offset = newline + 1
+	var line_end := source.find("\n", offset)
+	if line_end < 0:
+		line_end = source.length()
+	return mini(offset + maxi(0, column), line_end)
+
+
+func _offset_to_line_column(source: String, offset: int) -> Vector2i:
+	offset = clampi(offset, 0, source.length())
+	var line := source.count("\n", 0, offset) if offset > 0 else 0
+	var line_start := source.rfind("\n", offset - 1) + 1 if offset > 0 else 0
+	return Vector2i(line, offset - line_start)
 
 
 func is_duplicate(by_uid: String, cseq: int, cid: String = "") -> bool:

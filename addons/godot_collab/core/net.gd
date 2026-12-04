@@ -279,6 +279,9 @@ func broadcast(msg: Dictionary, except_pid: int = -1, low_priority: bool = false
 	if _conns.is_empty():
 		return
 	var framed := _encode(msg)
+	if framed.size() > MAX_MESSAGE_BYTES:
+		Log.error("net", "Refusing to broadcast a %s message of %s (limit %s)" % [str(msg.get("t", "?")), String.humanize_size(framed.size()), String.humanize_size(MAX_MESSAGE_BYTES)])
+		return
 	for pid in _conns:
 		var c: Conn = _conns[pid]
 		if pid == except_pid or not c.authorized:
@@ -290,6 +293,8 @@ func broadcast(msg: Dictionary, except_pid: int = -1, low_priority: bool = false
 
 
 func _queue(c: Conn, msg: Dictionary, low_priority: bool) -> bool:
+	if c.stream == null or c.stream.get_status() != StreamPeerTCP.STATUS_CONNECTED:
+		return false
 	var framed := _encode(msg)
 	if framed.size() > MAX_MESSAGE_BYTES:
 		Log.error("net", "Refusing to send a %s message of %s (limit %s)" % [str(msg.get("t", "?")), String.humanize_size(framed.size()), String.humanize_size(MAX_MESSAGE_BYTES)])

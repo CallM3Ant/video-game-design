@@ -31,6 +31,7 @@ const FULL_DIFF_LIMIT := 400
 const CHURN_LIMIT := 6
 const CHURN_GAP_MS := 400
 const CHURN_QUIET_MS := 1500
+const PING_EXPIRE_MS := 4500
 const ABSENT := "\u0001absent"
 
 
@@ -82,11 +83,14 @@ var remote_selections: Dictionary = {} # scene path -> peer id -> {nodes, name, 
 var _local_selection_path := ""
 var _local_selection_signature := ""
 var _last_selection_send := 0
+var following_pid := 0
+var remote_pings: Dictionary = {}
 
 
 func setup(p_session, p_env) -> void:
 	session = p_session
 	env = p_env
+	session.docs.scene_conflict_received.connect(_on_host_scene_conflict)
 	var ur: Object = env.undo_redo()
 	if ur != null:
 		ur.version_changed.connect(_on_undo_version)
@@ -110,6 +114,8 @@ func teardown() -> void:
 			tree.node_removed.disconnect(_on_tree_node_removed)
 			tree.node_renamed.disconnect(_on_tree_node_renamed)
 		_connected_signals = false
+	if session != null and session.docs != null and session.docs.scene_conflict_received.is_connected(_on_host_scene_conflict):
+		session.docs.scene_conflict_received.disconnect(_on_host_scene_conflict)
 	for path in trackers:
 		_free_graveyard(trackers[path], true)
 	trackers.clear()
@@ -122,7 +128,7 @@ func _online() -> bool:
 # --- session lifecycle ----------------------------------------------------------------------------
 
 func session_started() -> void:
-	trackers.clear()
+	reset_session_trackers()
 	_refresh_open_scenes(true)
 
 
@@ -184,13 +190,23 @@ func _on_tree_node_renamed(node: Node) -> void:
 
 
 func current_tracker() -> Tracker:
-	var root: Node = env.edited_root()
-	if root == null:
+	var raw_root: Variant = env.edited_root()
+	if not is_instance_valid(raw_root) or not raw_root is Node:
 		return null
+	var root: Node = raw_root
 	var tr: Tracker = trackers.get(root.scene_file_path)
-	if tr != null and tr.root == root:
+	if tr != null and is_instance_valid(tr.root) and tr.root == root:
 		return tr
 	return null
+
+
+func reset_session_trackers() -> void:
+	for path in trackers:
+		_free_graveyard(trackers[path], true)
+	trackers.clear()
+	remote_selections.clear()
+	_local_selection_path = ""
+	_local_selection_signature = ""
 
 
 func _new_tracker(path: String, root: Node) -> Tracker:
@@ -513,6 +529,8 @@ func process() -> void:
 	_refresh_open_scenes()
 	_retry_open()
 	var now := Util.now_ms()
+	_update_follow_camera()
+	_prune_remote_pings(Util.unix_ms())
 	_sync_local_selection(now)
 	_prune_remote_selections(now)
 	var tr := current_tracker()
@@ -715,6 +733,16 @@ func _forget_subtree(tr: Tracker, id: String, sim: Dictionary, keep: Dictionary 
 		tr.ids.erase(iid)
 
 
+func _property_is_held(tr: Tracker, key: String) -> bool:
+	if tr.held.has(key):
+		return true
+	for held_key in tr.held:
+		var conflict: Dictionary = tr.held[held_key]
+		if bool(conflict.get("remote", false)) and String(conflict.get("id", "")) + "/" + String(conflict.get("prop", "")) == key:
+			return true
+	return false
+
+
 func _diff_props(tr: Tracker, nodes: Array, passive: bool = false) -> Array:
 	var ops := []
 	for n in nodes:
@@ -729,13 +757,13 @@ func _diff_props(tr: Tracker, nodes: Array, passive: bool = false) -> Array:
 		var reset := []
 		var old_props: Dictionary = old.props
 		for k in props:
-			if tr.held.has(id + "/" + String(k)):
+			if _property_is_held(tr, id + "/" + String(k)):
 				continue
 			if not old_props.has(k) or not Wire.same(props[k], old_props[k]):
 				if not _volatile(id + "/" + String(k), props[k], passive):
 					changed[k] = props[k]
 		for k in old_props:
-			if not props.has(k) and not tr.held.has(id + "/" + String(k)):
+			if not props.has(k) and not _property_is_held(tr, id + "/" + String(k)):
 				reset.append(k)
 		if not changed.is_empty() or not reset.is_empty():
 			var before := {}
@@ -844,6 +872,9 @@ func on_message(m: Dictionary) -> void:
 	if t == "sc_selection":
 		_on_remote_selection(m)
 		return
+	if t == "sc_ping":
+		_on_remote_ping(m)
+		return
 	var tr: Tracker = trackers.get(path)
 	if tr == null:
 		return
@@ -894,6 +925,62 @@ func _sync_local_selection(now: int) -> void:
 	_local_selection_signature = signature
 	_last_selection_send = now
 	session.send({"t": "sc_selection", "path": path, "nodes": selected_paths})
+
+
+func toggle_follow(pid: int) -> bool:
+	following_pid = 0 if following_pid == pid else pid
+	_update_follow_camera()
+	return following_pid == pid
+
+
+func ping_camera(pid: int) -> bool:
+	var tr := current_tracker()
+	var peer: Dictionary = session.peers.get(pid, {}) if _online() else {}
+	if tr == null or peer.is_empty() or String(peer.get("scene", "")) != tr.path or not peer.get("camera") is Transform3D:
+		return false
+	return session.send({"t": "sc_ping", "path": tr.path, "target": pid, "point": peer.camera.origin})
+
+
+func _update_follow_camera() -> void:
+	if following_pid == 0 or not _online():
+		return
+	var tr := current_tracker()
+	var peer: Dictionary = session.peers.get(following_pid, {})
+	if tr == null or peer.is_empty() or String(peer.get("scene", "")) != tr.path or not peer.get("camera") is Transform3D:
+		return
+	var viewport := EditorInterface.get_editor_viewport_3d(0)
+	var camera := viewport.get_camera_3d() if viewport != null else null
+	if camera != null:
+		camera.global_transform = peer.camera
+
+
+func _on_remote_ping(m: Dictionary) -> void:
+	var point: Variant = m.get("point")
+	var path := String(m.get("path", ""))
+	if not point is Vector3 or not trackers.has(path):
+		return
+	var pings: Dictionary = remote_pings.get(path, {})
+	var id := Util.random_hex(4)
+	pings[id] = {
+		"pid": int(m.get("pid", 0)), "point": point, "name": String(m.get("name", "Teammate")),
+		"color": Color.html(String(m.get("color", "66ccff"))), "stamp": int(m.get("stamp", Util.unix_ms())),
+	}
+	remote_pings[path] = pings
+	remote_selection_changed.emit()
+
+
+func _prune_remote_pings(now_ms: int) -> void:
+	var changed := false
+	for path in remote_pings.keys():
+		var pings: Dictionary = remote_pings[path]
+		for id in pings.keys():
+			if now_ms - int(pings[id].get("stamp", 0)) > PING_EXPIRE_MS:
+				pings.erase(id)
+				changed = true
+		if pings.is_empty():
+			remote_pings.erase(path)
+	if changed:
+		remote_selection_changed.emit()
 
 
 func _on_remote_selection(m: Dictionary) -> void:
@@ -1039,6 +1126,15 @@ func draw_remote_selection_3d(overlay: Control) -> void:
 		var color: Color = entry.color
 		overlay.draw_rect(rect, color, false, 2.0)
 		overlay.draw_string(overlay.get_theme_default_font(), rect.position + Vector2(2, -4), String(entry.name), HORIZONTAL_ALIGNMENT_LEFT, -1, overlay.get_theme_default_font_size(), color)
+	for ping in remote_pings.get(tr.path, {}).values():
+		var point3: Vector3 = ping.point
+		if camera.is_position_behind(point3):
+			continue
+		var point := camera.unproject_position(point3)
+		var color: Color = ping.color
+		overlay.draw_circle(point, 14.0, Color(0, 0, 0, 0.55))
+		overlay.draw_arc(point, 18.0, 0.0, TAU, 24, color, 3.0, true)
+		overlay.draw_string(overlay.get_theme_default_font(), point + Vector2(10, -14), "PING - " + String(ping.name), HORIZONTAL_ALIGNMENT_LEFT, -1, overlay.get_theme_default_font_size(), color)
 
 
 func _on_state(tr: Tracker, m: Dictionary) -> void:
@@ -1236,11 +1332,11 @@ func _apply_remote(tr: Tracker, ops: Array) -> void:
 				var props := {}
 				var src: Dictionary = op.get("props", {})
 				for k in src:
-					if not pend.call(String(k)) and not tr.held.has(id + "/" + String(k)):
+					if not pend.call(String(k)) and not _property_is_held(tr, id + "/" + String(k)):
 						props[k] = src[k]
 				var reset := []
 				for k in op.get("reset", []):
-					if not pend.call(String(k)) and not tr.held.has(id + "/" + String(k)):
+					if not pend.call(String(k)) and not _property_is_held(tr, id + "/" + String(k)):
 						reset.append(k)
 				_apply_props(tr, n5, id, props, reset, false)
 				touched[id] = n5
@@ -1767,10 +1863,21 @@ func _merge_props(tr: Tracker, n: Node, id: String, rec: Dictionary, first: bool
 		elif Wire.same(t, b):
 			continue
 		else:
-			tr.held[key] = {"id": id, "prop": String(k), "node": node_path, "mine": m, "theirs": t}
-			held_new += 1
-			Log.warn("scene", "%s: '%s.%s' was changed by you AND by someone else while apart - holding it for your decision (yours: %s, theirs: %s)" % [
-				tr.path.get_file(), node_path, k, Wire.brief(m, 40), Wire.brief(t, 40)])
+			if session.is_host:
+				tr.held[key] = {"id": id, "prop": String(k), "node": node_path, "mine": m, "theirs": t}
+				held_new += 1
+				Log.warn("scene", "%s: '%s.%s' has an offline conflict - host decision required (host: %s, peer: %s)" % [
+					tr.path.get_file(), node_path, k, Wire.brief(m, 40), Wire.brief(t, 40)])
+			else:
+				if _is_absent(t):
+					to_reset.append(k)
+				else:
+					to_set[k] = t
+				session.send({
+					"t": "sc_conflict", "path": tr.path, "id": id, "prop": String(k),
+					"node": node_path, "client_value": m, "host_value": t,
+				})
+				Log.warn("scene", "%s: host's value for '%s.%s' won during reconnect" % [tr.path.get_file(), node_path, k])
 	_apply_props(tr, n, id, to_set, to_reset, false)
 	return to_set.size() + to_reset.size()
 
@@ -1780,6 +1887,8 @@ func _merge_props(tr: Tracker, n: Node, id: String, rec: Dictionary, first: bool
 ## Every property that both sides changed while apart and that still awaits a decision.
 func held_list() -> Array:
 	var out := []
+	if not session.is_host:
+		return out
 	for path in trackers:
 		var tr: Tracker = trackers[path]
 		for key in tr.held:
@@ -1791,12 +1900,57 @@ func held_list() -> Array:
 	return out
 
 
+func _on_host_scene_conflict(pid: int, message: Dictionary) -> void:
+	if not session.is_host:
+		return
+	var path := String(message.get("path", ""))
+	var tr: Tracker = trackers.get(path)
+	if tr == null or not tr.ready or not tr.live:
+		session.notice.emit("%s proposed an offline scene edit for %s. The host copy was kept." % [session.peer_name(pid), path.get_file()], 1)
+		return
+	var id := String(message.get("id", ""))
+	var prop := String(message.get("prop", ""))
+	var key := id + "/" + prop + "#" + str(pid)
+	if not tr.cache.has(id) or prop.is_empty():
+		return
+	tr.held[key] = {
+		"id": id, "prop": prop, "node": String(message.get("node", id)),
+		"mine": message.get("host_value"), "theirs": message.get("client_value"),
+		"remote": true, "pid": pid,
+	}
+	Log.warn("scene", "%s proposed a conflicting %s.%s; the host must decide" % [session.peer_name(pid), path.get_file(), prop])
+	session.notice.emit("%s changed the same scene property as the host. Resolve it in Conflicts." % session.peer_name(pid), 1)
+	held_changed.emit()
+
+
 func resolve_held(scene_path: String, key: String, use_mine: bool) -> bool:
+	if not session.is_host:
+		return false
 	var tr: Tracker = trackers.get(scene_path)
 	if tr == null or not tr.held.has(key):
 		return false
 	var h: Dictionary = tr.held[key]
 	tr.held.erase(key)
+	if bool(h.get("remote", false)):
+		var remote_name: String = session.peer_name(int(h.get("pid", 0)))
+		if use_mine:
+			Log.info("scene", "Host kept its value for %s.%s; ignored %s's proposal" % [h.get("node", ""), h.get("prop", ""), remote_name])
+		else:
+			var target := _node_by_id(tr, String(h.get("id", "")))
+			if target == null:
+				tr.held[key] = h
+				return false
+			applying = true
+			var theirs: Variant = h.get("theirs")
+			if _is_absent(theirs):
+				_apply_props(tr, target, String(h.id), {}, [String(h.prop)], false)
+			else:
+				_apply_props(tr, target, String(h.id), {String(h.prop): theirs}, [], false)
+			applying = false
+			Log.info("scene", "Host accepted %s's value for %s.%s" % [remote_name, h.get("node", ""), h.get("prop", "")])
+			capture_now(scene_path)
+		held_changed.emit()
+		return true
 	if use_mine:
 		Log.info("scene", "Kept your value for %s.%s; sending it to everyone" % [h.get("node", ""), h.get("prop", "")])
 		capture_now(scene_path)

@@ -1,6 +1,7 @@
 extends SceneTree
 
 const OT := preload("res://addons/godot_collab/core/ot.gd")
+const OTClient := preload("res://addons/godot_collab/core/ot_client.gd")
 
 var _failed := 0
 var _checks := 0
@@ -19,6 +20,7 @@ func _run() -> void:
 	_test_diff()
 	_test_merge()
 	_test_index()
+	_test_client_compose_failure()
 	if _failed > 0:
 		printerr("OT tests failed: %d of %d checks" % [_failed, _checks])
 		quit(1)
@@ -71,6 +73,7 @@ func _test_basics() -> void:
 	var back = OT.from_array(arr)
 	_expect(back != null and back.apply("abcd") == "abXYd", "array round trip")
 	_expect(OT.from_array(["x", {}]) == null, "invalid array rejected")
+	_expect(OT.from_array([1.5]) == null, "fractional operation components are rejected")
 	_expect(OT.create().retain(3).is_noop(), "retain only is noop")
 	_expect(OT.create().retain(1).insert("a").is_pure_insert(), "pure insert")
 	_expect(OT.create().retain(1).delete(1).is_pure_delete(), "pure delete")
@@ -176,3 +179,14 @@ func _test_index() -> void:
 	var del = OT.create().retain(1).delete(2).retain(1)
 	_expect(del.transform_index(2) == 1, "index inside deleted range collapses")
 	_expect(del.transform_index(3) == 1, "index after deleted range shifts back")
+
+
+func _test_client_compose_failure() -> void:
+	var client := OTClient.new()
+	client.rev = 0
+	client.apply_client(OT.create().retain(4).insert("a"))
+	client.apply_client(OT.create().retain(5).insert("b"))
+	var buffered: Array = client.buffer.to_array().duplicate()
+	var ok := client.apply_client(OT.create().retain(3).insert("bad"))
+	_expect(not ok, "an incompatible pending edit is rejected")
+	_expect(client.buffer.to_array() == buffered, "a compose failure cannot discard the earlier buffered edits")

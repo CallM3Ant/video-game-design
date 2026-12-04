@@ -41,7 +41,7 @@ func is_own(by: String, my_uid: String, op_cid: String, op_cseq: int) -> bool:
 
 
 ## A local edit was already applied to the editor; queue it for the host.
-func apply_client(op: RefCounted) -> void:
+func apply_client(op: RefCounted) -> bool:
 	if outstanding == null:
 		cseq += 1
 		outstanding = op
@@ -51,7 +51,10 @@ func apply_client(op: RefCounted) -> void:
 		buffer = op
 	else:
 		var composed: RefCounted = buffer.compose(op)
-		buffer = composed if composed != null else op
+		if composed == null:
+			return false
+		buffer = composed
+	return true
 
 
 ## The host confirmed our outstanding op.

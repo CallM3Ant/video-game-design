@@ -135,6 +135,14 @@ func _remove_dir(path: String) -> void:
 	DirAccess.remove_absolute(path)
 
 
+func _host_accept(rel: String) -> bool:
+	var host: Peer = _peers[0]
+	var pending: bool = await _pump(func(): return host.files.conflicts.has(rel), 8.0)
+	if not pending or not host.files.resolve(rel, "theirs"):
+		return false
+	return await _pump(func(): return host.hash_of(rel) != "" and not host.files.conflicts.has(rel), 10.0)
+
+
 func _run() -> void:
 	_root = OS.get_temp_dir().path_join("collab_files_test_%d" % Time.get_ticks_msec())
 	DirAccess.make_dir_recursive_absolute(_root)
@@ -231,6 +239,7 @@ func _scenario_initial_pull_and_live() -> void:
 	await _connect(dana)
 	await _pump(func(): return _plan_done(dana) and dana.read("a.txt") == "hello world\n", 12.0)
 	cole.write("levels/one.tscn", "[gd_scene format=3]\n")
+	_expect(await _host_accept("levels/one.tscn"), "the host explicitly approves a new client file")
 	ok = await _pump(func(): return host.read("levels/one.tscn") == "[gd_scene format=3]\n" and dana.read("levels/one.tscn") == "[gd_scene format=3]\n")
 	_expect(ok, "a file created by a client reaches the host and the others")
 	cole.make_dir("plugin_sources/custom_plugin/empty/nested")
@@ -238,6 +247,8 @@ func _scenario_initial_pull_and_live() -> void:
 	cole.write("plugin_sources/custom_plugin/notes.txt", "plugin notes\n")
 	cole.busy["res://scenes/added_in_editor.tscn"] = true
 	cole.write("scenes/added_in_editor.tscn", "[gd_scene format=3]\n")
+	for rel in ["plugin_sources/custom_plugin/plugin.cfg", "plugin_sources/custom_plugin/notes.txt", "scenes/added_in_editor.tscn"]:
+		_expect(await _host_accept(rel), "the host approves %s" % rel)
 	ok = await _pump(func(): return (
 		host.read("plugin_sources/custom_plugin/plugin.cfg") == "[plugin]\nname=Custom\n"
 		and dana.read("plugin_sources/custom_plugin/notes.txt") == "plugin notes\n"
@@ -253,6 +264,7 @@ func _scenario_initial_pull_and_live() -> void:
 	_expect(ok, "deleting an empty folder propagates to every peer")
 	cole.make_dir("heyo/nested")
 	cole.write("heyo/nested/keep.txt", "this folder should be deleted everywhere\n")
+	_expect(await _host_accept("heyo/nested/keep.txt"), "the host approves a new file inside a shared folder")
 	ok = await _pump(func(): return (
 		host.read("heyo/nested/keep.txt") == "this folder should be deleted everywhere\n"
 		and dana.read("heyo/nested/keep.txt") == "this folder should be deleted everywhere\n"))
@@ -270,11 +282,13 @@ func _scenario_initial_pull_and_live() -> void:
 	_expect(not DirAccess.dir_exists_absolute(host.path("heyo")) and not DirAccess.dir_exists_absolute(dana.path("heyo")), "a deleted folder does not reappear on the next scan")
 	cole.make_dir("heyo/nested")
 	cole.write("heyo/nested/reborn.txt", "folder was intentionally recreated\n")
+	_expect(await _host_accept("heyo/nested/reborn.txt"), "the host approves a recreated file")
 	ok = await _pump(func(): return (
 		host.read("heyo/nested/reborn.txt") == "folder was intentionally recreated\n"
 		and dana.read("heyo/nested/reborn.txt") == "folder was intentionally recreated\n"))
 	_expect(ok, "a folder can be recreated after everyone deleted it")
 	var rename_err := DirAccess.rename_absolute(cole.path("heyo"), cole.path("renamed_heyo"))
+	_expect(await _host_accept("renamed_heyo/nested/reborn.txt"), "the host approves a renamed-in file path")
 	ok = await _pump(func(): return (
 		rename_err == OK
 		and host.read("renamed_heyo/nested/reborn.txt") == "folder was intentionally recreated\n"
@@ -366,13 +380,21 @@ func _scenario_offline_merge_and_conflict() -> void:
 	cole.write("clash.txt", "a\nCOLE-B\nc\n")
 	await _settle(300)
 	await _connect(cole)
-	ok = await _pump(func(): return cole.files.conflicts.has("clash.txt"), 12.0)
-	_expect(ok, "overlapping edits are held as a conflict")
+	ok = await _pump(func(): return host.files.conflicts.has("clash.txt"), 12.0)
+	_expect(ok, "overlapping edits become a host-only conflict")
+	_expect(cole.files.conflicts.is_empty() and not cole.files.resolve("clash.txt", "mine"), "clients cannot resolve or accept local conflict prompts")
 	_expect(cole.read("clash.txt") == "a\nCOLE-B\nc\n" and host.read("clash.txt") == "a\nHOST-B\nc\n", "neither side was overwritten while held")
 	await _settle(600)
-	_expect(cole.files.conflicts.has("clash.txt") and cole.read("clash.txt") == "a\nCOLE-B\nc\n", "a held file stays held (not re-sent)")
+	_expect(host.files.conflicts.has("clash.txt") and cole.read("clash.txt") == "a\nCOLE-B\nc\n", "the host-held file stays held while awaiting its decision")
+	cole.session.leave()
+	await _settle(100)
+	cole.files.session_lost()
+	_expect(not cole.files.resolve("clash.txt", "mine") and host.files.conflicts.has("clash.txt"), "an offline client cannot resolve the host's conflict")
+	await _connect(cole)
 	# Resolve with markers, then keep-mine / use-theirs on fresh conflicts.
-	_expect(cole.files.resolve("clash.txt", "markers"), "markers resolution")
+	_expect(host.files.resolve("clash.txt", "markers"), "host writes marker resolution")
+	ok = await _pump(func(): return cole.read("clash.txt").contains("<<<<<<<"), 10.0)
+	_expect(ok, "the host's marker decision reaches the requesting client")
 	_expect(cole.read("clash.txt").contains("<<<<<<<") and cole.read("clash.txt").contains("COLE-B") and cole.read("clash.txt").contains("HOST-B"), "markers contain both versions")
 	cole.write("clash.txt", "a\nBOTH-B\nc\n")
 	ok = await _pump(func(): return host.read("clash.txt") == "a\nBOTH-B\nc\n" and dana.read("clash.txt") == "a\nBOTH-B\nc\n")
@@ -385,11 +407,11 @@ func _scenario_offline_merge_and_conflict() -> void:
 	cole.write("clash.txt", "a\nCOLE-C\nc\n")
 	await _pump(func(): return dana.read("clash.txt") == "a\nHOST-C\nc\n")
 	await _connect(cole)
-	await _pump(func(): return cole.files.conflicts.has("clash.txt"), 12.0)
+	await _pump(func(): return host.files.conflicts.has("clash.txt"), 12.0)
 	await _settle(300)
-	_expect(cole.files.resolve("clash.txt", "mine"), "keep mine")
-	ok = await _pump(func(): return host.read("clash.txt") == "a\nCOLE-C\nc\n" and dana.read("clash.txt") == "a\nCOLE-C\nc\n", 10.0)
-	_expect(ok, "keep mine overwrites the host's version everywhere")
+	_expect(host.files.resolve("clash.txt", "mine"), "host keeps its version")
+	ok = await _pump(func(): return cole.read("clash.txt") == "a\nHOST-C\nc\n" and dana.read("clash.txt") == "a\nHOST-C\nc\n", 10.0)
+	_expect(ok, "keep host overwrites the client's proposal everywhere")
 	# Use theirs.
 	cole.session.leave()
 	await _settle(100)
@@ -398,11 +420,11 @@ func _scenario_offline_merge_and_conflict() -> void:
 	cole.write("clash.txt", "a\nCOLE-D\nc\n")
 	await _pump(func(): return dana.read("clash.txt") == "a\nHOST-D\nc\n")
 	await _connect(cole)
-	await _pump(func(): return cole.files.conflicts.has("clash.txt"), 12.0)
+	await _pump(func(): return host.files.conflicts.has("clash.txt"), 12.0)
 	await _settle(300)
-	_expect(cole.files.resolve("clash.txt", "theirs"), "use theirs")
-	ok = await _pump(func(): return cole.read("clash.txt") == "a\nHOST-D\nc\n", 10.0)
-	_expect(ok and cole.files.conflicts.is_empty(), "use theirs adopts the host's version and clears the conflict")
+	_expect(host.files.resolve("clash.txt", "theirs"), "host accepts the client's proposed version")
+	ok = await _pump(func(): return host.read("clash.txt") == "a\nCOLE-D\nc\n" and cole.read("clash.txt") == "a\nCOLE-D\nc\n", 10.0)
+	_expect(ok and host.files.conflicts.is_empty(), "the host's decision is accepted everywhere and clears the conflict")
 
 
 func _scenario_stale_changes_never_win() -> void:
@@ -434,12 +456,12 @@ func _scenario_stale_changes_never_win() -> void:
 	cole.write_bytes("pic.png", PackedByteArray([7, 7, 7, 7, 7]))
 	await _pump(func(): return dana.hash_of("pic.png") == host.hash_of("pic.png"))
 	await _connect(cole)
-	ok = await _pump(func(): return cole.files.conflicts.has("pic.png"), 12.0)
-	_expect(ok, "a binary file changed on both sides is held")
+	ok = await _pump(func(): return host.files.conflicts.has("pic.png"), 12.0)
+	_expect(ok, "a binary file changed on both sides is held by the host")
 	_expect(FileAccess.get_file_as_bytes(cole.path("pic.png")).size() == 5 and FileAccess.get_file_as_bytes(host.path("pic.png")).size() == 4, "both binary versions untouched")
-	cole.files.resolve("pic.png", "theirs")
+	host.files.resolve("pic.png", "mine")
 	ok = await _pump(func(): return cole.hash_of("pic.png") == host.hash_of("pic.png"), 8.0)
-	_expect(ok, "use theirs on a binary file")
+	_expect(ok, "the host can resolve a binary conflict")
 
 
 func _scenario_delete_ignore_busy() -> void:
@@ -447,6 +469,7 @@ func _scenario_delete_ignore_busy() -> void:
 	var cole: Peer = _peers[1]
 	var dana: Peer = _peers[2]
 	cole.write("trash.txt", "bye\n")
+	_expect(await _host_accept("trash.txt"), "the host approves the file that will be deleted")
 	await _pump(func(): return host.read("trash.txt") == "bye\n" and dana.read("trash.txt") == "bye\n")
 	DirAccess.remove_absolute(cole.path("trash.txt"))
 	var ok: bool = await _pump(func(): return host.read("trash.txt") == "<missing>" and dana.read("trash.txt") == "<missing>", 10.0)
@@ -473,3 +496,63 @@ func _scenario_delete_ignore_busy() -> void:
 	cole.busy.clear()
 	ok = await _pump(func(): return cole.read("open.gd") == "v2 from host\n", 12.0)
 	_expect(ok, "it catches up once the editor closes it")
+	cole.write("client_only.gd", "# proposed extra path\n")
+	ok = await _pump(func(): return host.files.conflicts.has("client_only.gd"), 8.0)
+	_expect(ok, "a client-only path waits for the host instead of silently joining the project")
+	_expect(host.files.resolve("client_only.gd", "mine"), "the host can reject a proposed filename")
+	ok = await _pump(func(): return cole.read("client_only.gd") == "<missing>" and not host.files.conflicts.has("client_only.gd"), 10.0)
+	_expect(ok, "rejecting a path removes it from the client and keeps the host tree exact")
+	cole.busy["res://client_only_busy.gd"] = true
+	cole.write("client_only_busy.gd", "# busy proposed path\n")
+	ok = await _pump(func(): return host.files.conflicts.has("client_only_busy.gd"), 8.0)
+	_expect(ok and host.files.resolve("client_only_busy.gd", "mine"), "the host can reject a proposed path while the client editor is open")
+	await _settle(400)
+	_expect(cole.read("client_only_busy.gd") != "<missing>", "a busy proposed file is not removed behind the open editor")
+	cole.busy.clear()
+	ok = await _pump(func(): return cole.read("client_only_busy.gd") == "<missing>", 10.0)
+	_expect(ok, "the host rejection is applied after the client closes the file")
+	# If an editor opens while the transfer is already in flight, the completed bytes are kept
+	# and applied when that editor closes instead of being discarded.
+	cole.write("during_transfer.txt", "old\n")
+	_expect(await _host_accept("during_transfer.txt"), "the host approves the mid-transfer test file")
+	await _pump(func(): return host.read("during_transfer.txt") == "old\n" and dana.read("during_transfer.txt") == "old\n")
+	var incoming := "new from host\n".to_utf8_buffer()
+	cole.busy["res://during_transfer.txt"] = true
+	cole.files._pending_pulls["during_transfer.txt"] = {"purpose": "pull", "hash": Util.sha256_bytes(incoming), "t": Util.now_ms()}
+	cole.files.on_message({
+		"t": "file_data", "rel": "during_transfer.txt", "hash": Util.sha256_bytes(incoming),
+		"size": incoming.size(), "count": 1,
+	})
+	cole.files.on_message({"t": "file_chunk", "rel": "during_transfer.txt", "hash": Util.sha256_bytes(incoming), "i": 0, "data": incoming})
+	_expect(cole.read("during_transfer.txt") == "old\n", "a transfer that becomes busy leaves the editor file untouched")
+	cole.busy.clear()
+	ok = await _pump(func(): return cole.read("during_transfer.txt") == "new from host\n")
+	_expect(ok, "the completed in-flight bytes are applied after the editor closes")
+	# Malformed chunks never create an unsolicited or out-of-range transfer.
+	var bogus := "bad\n".to_utf8_buffer()
+	cole.files._pending_pulls["malformed.txt"] = {"purpose": "pull", "t": Util.now_ms()}
+	cole.files.on_message({
+		"t": "file_data", "rel": "malformed.txt", "hash": Util.sha256_bytes(bogus),
+		"size": bogus.size(), "count": 1,
+	})
+	cole.files.on_message({"t": "file_chunk", "rel": "malformed.txt", "hash": Util.sha256_bytes(bogus), "i": 99, "data": bogus})
+	_expect(cole.read("malformed.txt") == "<missing>" and not cole.files._incoming.has("malformed.txt|" + Util.sha256_bytes(bogus)), "an invalid chunk is rejected")
+	# Scene-file pushes that arrive while the host scene is open are owned by the host queue.
+	host.busy["res://host_busy.tscn"] = true
+	cole.write("host_busy.tscn", "[gd_scene format=3]\n# first\n")
+	await _settle(500)
+	_expect(not host.files._host_pending_puts.is_empty(), "a client file update waits while the host owns the scene")
+	cole.write("host_busy.tscn", "[gd_scene format=3]\n# latest\n")
+	await _settle(500)
+	host.busy.clear()
+	ok = await _pump(func(): return host.files.conflicts.has("host_busy.tscn"), 12.0)
+	_expect(ok and host.files.resolve("host_busy.tscn", "theirs"), "the host approves the queued new scene")
+	ok = await _pump(func(): return host.read("host_busy.tscn") == "[gd_scene format=3]\n# latest\n" and dana.read("host_busy.tscn") == "[gd_scene format=3]\n# latest\n", 12.0)
+	_expect(ok, "the latest queued scene update reaches the host and everybody else after release")
+	host.busy["res://host_busy.tscn"] = true
+	DirAccess.remove_absolute(cole.path("host_busy.tscn"))
+	await _settle(500)
+	_expect(not host.files._host_pending_deletes.is_empty() and host.read("host_busy.tscn") != "<missing>", "a scene delete waits for the host owner to close it")
+	host.busy.clear()
+	ok = await _pump(func(): return host.read("host_busy.tscn") == "<missing>" and dana.read("host_busy.tscn") == "<missing>", 12.0)
+	_expect(ok, "the queued scene delete completes after the host releases the file")

@@ -11,6 +11,7 @@ extends RefCounted
 const SELF_PATH := "res://addons/godot_collab/core/ot.gd"
 const FAST_COMPARE_CHUNK := 256
 const MAX_LCS_CELLS := 4000000
+const MAX_SERIALIZED_COMPONENTS := 200000
 
 static var _cls: GDScript = null
 
@@ -375,11 +376,11 @@ func to_array() -> Array:
 
 
 static func from_array(arr: Variant) -> RefCounted:
-	if not arr is Array:
+	if not arr is Array or arr.size() > MAX_SERIALIZED_COMPONENTS:
 		return null
 	var op := create()
 	for c in arr:
-		if typeof(c) == TYPE_INT or typeof(c) == TYPE_FLOAT:
+		if typeof(c) == TYPE_INT:
 			var n := int(c)
 			if n > 0:
 				op.retain(n)

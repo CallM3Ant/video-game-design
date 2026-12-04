@@ -79,6 +79,11 @@ func _test_handshake() -> void:
 	bad.join("127.0.0.1", PORT, "wrong", "Eve")
 	ok = await _pump(func(): return not bad.last_reject.is_empty())
 	_expect(ok and bad.last_reject.contains("project code") and not bad.joined_ok, "wrong project code rejected: " + bad.last_reject)
+	var invalid := _make()
+	invalid.my_uid = ""
+	invalid.join("127.0.0.1", PORT, "secret", "Broken")
+	ok = await _pump(func(): return not invalid.last_reject.is_empty())
+	_expect(ok and invalid.last_reject.contains("identity") and not invalid.joined_ok, "invalid peer identities are rejected")
 	var dup := _make()
 	dup.join("127.0.0.1", PORT, "secret", "Cole Two")
 	ok = await _pump(func(): return dup.joined_ok)
@@ -152,6 +157,11 @@ func _test_scene_docs() -> void:
 	c1.send({"t": "sc_ops", "path": "res://a.tscn", "epoch": "stale", "cseq": 2, "ops": []})
 	ok = await _pump(func(): return in1.any(func(m): return m.t == "sc_reject"))
 	_expect(ok and in1[0].reason == "epoch", "old epoch rejected")
+	# No-op batches acknowledge without advancing the shared scene revision.
+	in1.clear()
+	c1.send({"t": "sc_ops", "path": "res://a.tscn", "epoch": epoch, "cseq": 2, "ops": []})
+	ok = await _pump(func(): return in1.any(func(m): return m.t == "sc_ops"))
+	_expect(ok and host.docs.scenes["res://a.tscn"].rev == 1, "an empty scene batch does not advance the revision")
 	# An invalid op rejects but keeps the valid prefix consistent for everyone.
 	in1.clear()
 	in2.clear()
@@ -198,6 +208,8 @@ class Editor:
 	var text := ""
 	var client: RefCounted
 	var inbox: Array = []
+	var can_edit := false
+	var comments: Dictionary = {}
 	var OTc
 	var OTm
 
@@ -214,6 +226,8 @@ class Editor:
 		session.send({"t": "tx_open", "path": path})
 
 	func type_at(index: int, s: String) -> void:
+		if not can_edit:
+			return
 		var before := text
 		text = before.substr(0, index) + s + before.substr(index)
 		client.apply_client(OTm.diff(before, text))
@@ -226,6 +240,11 @@ class Editor:
 				if m.has("text"):
 					text = m.text
 					client.reset(int(m.rev), String(m.epoch))
+				can_edit = bool(m.get("can_edit", true))
+			"tx_control":
+				can_edit = bool(m.get("can_edit", false))
+			"tx_comment":
+				comments[String(m.id)] = m
 			"tx_op":
 				if client.is_own(String(m.by), session.my_uid, String(m.cid), int(m.cseq)):
 					client.server_ack()
@@ -251,34 +270,50 @@ func _test_text_docs() -> void:
 	eb.open()
 	var ok: bool = await _pump(func(): return ea.text != "" and eb.text != "")
 	_expect(ok and ea.text == "alpha\nbeta\ngamma\n" and eb.text == ea.text, "both editors load the host's text")
-	# Concurrent typing in different places and at the same place.
-	ea.type_at(0, "A-")
-	eb.type_at(eb.text.length(), "B-end\n")
-	ea.type_at(8, "X")
-	eb.type_at(8, "Y")
-	ok = await _pump(func(): return not ea.client.has_pending() and not eb.client.has_pending() and ea.text == eb.text and ea.text.contains("B-end"))
-	_expect(ok and ea.text == eb.text, "concurrent edits converge: %s vs %s" % [ea.text.c_escape(), eb.text.c_escape()])
-	_expect(ea.text.begins_with("A-alpha") and ea.text.contains("X") and ea.text.contains("Y") and ea.text.ends_with("B-end\n"), "all concurrent edits survive: " + ea.text.c_escape())
-	# Resume after a dropped connection: the host replays what was missed.
-	var epoch: String = eb.client.epoch
-	var rev: int = eb.client.rev
-	b.leave()
-	ea.type_at(0, "while-away ")
-	await _pump(func(): return not ea.client.has_pending())
-	b.join("127.0.0.1", PORT, "k", "B")
-	await _pump(func(): return b.joined_ok)
+	_expect(not ea.can_edit and not eb.can_edit, "existing host scripts start read-only until somebody explicitly requests control")
+	a.send({"t": "tx_claim", "path": "res://s.gd"})
+	ok = await _pump(func(): return ea.can_edit)
+	_expect(ok, "the first request obtains control when the host has not opened the existing script")
+	# A viewer cannot edit the shared document.
+	var before_rev: int = host.docs.texts["res://s.gd"].rev
+	b.send({"t": "tx_op", "path": "res://s.gd", "rev": eb.client.rev, "op": [0, "forbidden"], "cseq": 1, "cid": eb.client.cid, "epoch": eb.client.epoch})
 	var seen: Array = []
 	b.message.connect(func(m): seen.append(m))
-	b.send({"t": "tx_open", "path": "res://s.gd", "epoch": epoch, "rev": rev})
+	ok = await _pump(func(): return seen.any(func(m): return m.t == "tx_reject"))
+	_expect(ok and host.docs.texts["res://s.gd"].rev == before_rev, "a view-only editor's operation is rejected by the host")
+	# Request control, release, and hand off in queue order.
+	ea.type_at(0, "A-")
+	await _pump(func(): return eb.text == ea.text)
+	b.send({"t": "tx_claim", "path": "res://s.gd"})
+	await _pump(func(): return host.docs.texts["res://s.gd"].control_queue.has(b.my_pid))
+	_expect(not eb.can_edit, "requesting control queues the viewer until the owner releases")
+	a.send({"t": "tx_release", "path": "res://s.gd"})
+	ok = await _pump(func(): return eb.can_edit and not ea.can_edit)
+	_expect(ok, "release hands control to the next requesting viewer")
+	eb.type_at(eb.text.length(), "B-end\n")
+	ok = await _pump(func(): return not ea.client.has_pending() and not eb.client.has_pending() and ea.text == eb.text and ea.text.contains("B-end"))
+	_expect(ok and ea.text.begins_with("A-alpha") and ea.text.ends_with("B-end\n"), "the new owner edits while the former owner remains view-only")
+	# Comments are overlays: they never change the document.
+	var comment_rev: int = host.docs.texts["res://s.gd"].rev
+	b.send({"t": "tx_comment", "path": "res://s.gd", "id": "123456789abc", "text": "Check this line", "line": 0, "column": 0})
+	ok = await _pump(func(): return ea.comments.has("123456789abc"))
+	_expect(ok and host.docs.texts["res://s.gd"].rev == comment_rev and ea.text == eb.text, "script comments broadcast as UI-only data")
+	# Owner disconnects: another watcher must explicitly request control.
+	var epoch: String = eb.client.epoch
+	b.leave()
+	await _pump(func(): return host.docs.texts["res://s.gd"].owner_pid == 0)
+	a.send({"t": "tx_claim", "path": "res://s.gd"})
+	await _pump(func(): return ea.can_edit)
+	ea.type_at(0, "while-away ")
+	b.join("127.0.0.1", PORT, "k", "B")
+	await _pump(func(): return b.joined_ok)
+	seen = []
+	b.message.connect(func(m): seen.append(m))
+	b.send({"t": "tx_open", "path": "res://s.gd", "epoch": epoch, "rev": eb.client.rev})
 	ok = await _pump(func(): return seen.any(func(m): return m.t == "tx_state"))
-	_expect(ok, "resume answered")
+	_expect(ok, "reconnect answered for a former owner")
 	var st: Dictionary = seen.filter(func(m): return m.t == "tx_state")[0]
-	_expect(st.has("since") and st.since.size() == 1 and not st.has("text"), "resume replays only the missed operations")
-	# A stale epoch gets a full state instead.
-	seen.clear()
-	b.send({"t": "tx_open", "path": "res://s.gd", "epoch": "other", "rev": 0})
-	ok = await _pump(func(): return seen.any(func(m): return m.t == "tx_state"))
-	_expect(ok and seen[0].has("text") and seen[0].text == ea.text, "unknown epoch gets the full text")
+	_expect(st.has("text") and not st.get("can_edit", false) and st.text == ea.text, "a reconnecting script always loads the host state and waits for control")
 	# Ops for an unknown epoch are rejected.
 	seen.clear()
 	b.send({"t": "tx_op", "path": "res://s.gd", "rev": 0, "op": [1], "cseq": 1, "cid": "x", "epoch": "nope"})

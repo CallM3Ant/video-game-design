@@ -29,7 +29,7 @@ const MAX_PARALLEL := 4
 const IGNORED_DIRS := [".git/", ".godot/", ".import/", ".vscode/", ".idea/", ".mono/", ".svn/", ".vs/", "addons/", "__pycache__/"]
 const IGNORED_FILES := ["export_presets.cfg", "export_credentials.cfg", ".DS_Store", "Thumbs.db", "desktop.ini"]
 const IGNORED_GLOBS := [
-	"*.tmp", "*.TMP", "*.collabtmp", "~*", "*~", "*.swp", "*.lnk",
+	"*.tmp", "*.TMP", "*.collabtmp*", "*.collabrollback*", "~*", "*~", "*.swp", "*.lnk",
 	# Godot-generated imported translations and exported game packages.
 	"*.translation", "*.exe", "*.pck", "*.app", "*.apk", "*.aab", "*.ipa",
 	"*.xcodeproj", "*.xcworkspace",
@@ -84,6 +84,9 @@ var _state_path := ""
 var _was_busy: Dictionary = {}
 var _last_plan_ms := 0
 var _live_cseq := 1000000
+var _waiting_on_host: Dictionary = {}
+var _host_pending_puts: Dictionary = {}
+var _host_pending_deletes: Dictionary = {}
 
 
 func setup(p_session, p_env) -> void:
@@ -167,6 +170,29 @@ func _safe_dir_rel(rel: String) -> bool:
 	return not rel.is_empty() and Util.is_safe_rel_path(rel) and not is_ignored(rel) and not is_ignored(rel + "/")
 
 
+func _flush_host_pending() -> void:
+	if session == null or not session.is_host:
+		return
+	for key in _host_pending_puts.keys():
+		var pending: Dictionary = _host_pending_puts[key]
+		var rel := String(pending.get("rel", ""))
+		var pid := int(pending.get("pid", 0))
+		if pid <= 0 or not session.peers.has(pid):
+			_host_pending_puts.erase(key)
+		elif not _is_busy(rel):
+			_host_pending_puts.erase(key)
+			_host_receive_put(pid, pending.head, pending.bytes)
+	for key in _host_pending_deletes.keys():
+		var pending: Dictionary = _host_pending_deletes[key]
+		var rel := String(pending.get("rel", ""))
+		var pid := int(pending.get("pid", 0))
+		if pid <= 0 or not session.peers.has(pid):
+			_host_pending_deletes.erase(key)
+		elif not _is_busy(rel):
+			_host_pending_deletes.erase(key)
+			_host_delete(pid, String(pending.get("uid", "")), rel, String(pending.get("base", "")))
+
+
 func _dir_paths(rel: String) -> Array:
 	var out := []
 	var current := ""
@@ -184,6 +210,12 @@ func _blob_path(hash: String) -> String:
 func _remember_blob(rel: String, hash: String, bytes: PackedByteArray) -> void:
 	if hash.is_empty() or bytes.size() > MAX_MERGE_BYTES or not _is_text_path(rel):
 		return
+	_remember_blob_any(hash, bytes)
+
+
+func _remember_blob_any(hash: String, bytes: PackedByteArray) -> void:
+	if hash.is_empty():
+		return
 	var p := _blob_path(hash)
 	if FileAccess.file_exists(p):
 		return
@@ -198,6 +230,13 @@ func _blob_text(hash: String) -> Variant:
 	if hash.is_empty() or not FileAccess.file_exists(p):
 		return null
 	return FileAccess.get_file_as_string(p)
+
+
+func _blob_bytes(hash: String) -> Variant:
+	var p := _blob_path(hash)
+	if hash.is_empty() or not FileAccess.file_exists(p):
+		return null
+	return FileAccess.get_file_as_bytes(p)
 
 
 func _is_text_path(rel: String) -> bool:
@@ -251,6 +290,7 @@ func process() -> void:
 	if not enabled:
 		return
 	_enter()
+	_flush_host_pending()
 	_detect_local_dir_deletions()
 	var now := Util.now_ms()
 	if not _cycle_started:
@@ -509,10 +549,27 @@ func _deferred_retry() -> void:
 		_was_busy.erase(rel)
 		if update is Dictionary:
 			if bool(update.get("deleted", false)):
-				_on_remote_deleted(rel)
+				if bool(update.get("force", false)):
+					_apply_delete(rel, "removed by the host's conflict decision")
+				else:
+					_on_remote_deleted(rel)
+			elif update.has("bytes"):
+				_pending_pulls[rel] = {"hash": String(update.get("hash", "")), "purpose": String(update.get("purpose", "pull")), "t": Util.now_ms()}
+				_client_receive_file({"rel": rel, "hash": update.hash}, update.bytes)
+			elif bool(update.get("force", false)):
+				_request_pull(rel, String(update.get("hash", "")), "force")
 			else:
 				_on_remote_changed(rel, String(update.get("hash", "")))
 	var now := Util.now_ms()
+	for rel in _inflight.keys():
+		var transfer: Dictionary = _inflight[rel]
+		if now - int(transfer.get("started", now)) > 90000:
+			_inflight.erase(rel)
+			var hash := String(transfer.get("hash", ""))
+			Log.warn("files", "No answer from the host for %s; retrying that upload" % rel)
+			var cached: Variant = _cache.get(rel)
+			if cached is Dictionary and String(cached.get("h", "")) == hash:
+				_on_local_file(rel, hash)
 	for rel in _pending_pulls.keys():
 		if now - int(_pending_pulls[rel].get("t", now)) > 45000:
 			Log.warn("files", "No answer from the host for %s; giving up on that transfer" % rel)
@@ -573,9 +630,14 @@ func _on_local_file(rel: String, hash: String) -> void:
 		session.broadcast({"t": "file_changed", "rel": rel, "hash": hash, "by": session.my_uid}, 1, true)
 		Log.info("files", "Local change to %s announced to everybody" % rel)
 		return
-	if _inflight.get(rel, "") == hash:
+	var inflight: Variant = _inflight.get(rel)
+	if inflight is Dictionary and String(inflight.get("hash", "")) == hash:
 		if text_file:
 			print("[Collab TX][files] change-decision rel=%s action=skip reason=already-in-flight" % rel)
+		return
+	if String(_waiting_on_host.get(rel, "")) == hash:
+		if text_file:
+			print("[Collab TX][files] change-decision rel=%s action=skip reason=host-busy" % rel)
 		return
 	if conflicts.has(rel):
 		if text_file:
@@ -673,33 +735,40 @@ func _after_plan() -> void:
 			_on_local_file(rel, String(_cache[rel].h))
 
 
-func _request_pull(rel: String, hash: String, purpose: String) -> void:
+func _request_pull(rel: String, hash: String, purpose: String) -> bool:
 	_pending_pulls[rel] = {"hash": hash, "purpose": purpose, "t": Util.now_ms()}
-	session.send({"t": "file_get", "rel": rel})
+	if not session.send({"t": "file_get", "rel": rel}):
+		_pending_pulls.erase(rel)
+		return false
 	Log.debug("files", "Requesting %s from the host (%s)" % [rel, purpose])
+	return true
 
 
-func _push(rel: String, hash: String, base_hash: String) -> void:
+func _push(rel: String, hash: String, base_hash: String) -> bool:
 	var abs_path := Util.rel_to_abs(rel)
 	if not FileAccess.file_exists(abs_path):
-		return
+		return false
 	var bytes := FileAccess.get_file_as_bytes(abs_path)
 	var real := Util.sha256_bytes(bytes)
 	if real != hash:
 		hash = real
-	_inflight[rel] = hash
+	_inflight[rel] = {"hash": hash, "started": Util.now_ms()}
 	_remember_blob(rel, hash, bytes)
 	if _is_text_path(rel):
 		var count := maxi(1, int(ceil(float(bytes.size()) / CHUNK_BYTES)))
 		print("[Collab TX][files] file_put rel=%s hash=%s base=%s bytes=%d chunks=%d" % [
 			rel, hash, base_hash, bytes.size(), count,
 		])
-	_send_blob("file_put", rel, hash, bytes, {"base": base_hash})
+	if not _send_blob("file_put", rel, hash, bytes, {"base": base_hash}):
+		_inflight.erase(rel)
+		Log.warn("files", "Could not send %s now; it will retry after the connection resumes" % rel)
+		return false
 	Log.info("files", "Sending %s (%s) to the host" % [rel, Util.format_bytes(bytes.size())])
+	return true
 
 
 ## Splits a file into chunks and sends them on the low-priority lane. `to_pid` < 0 sends to the host.
-func _send_blob(kind: String, rel: String, hash: String, bytes: PackedByteArray, extra: Dictionary, to_pid: int = -1) -> void:
+func _send_blob(kind: String, rel: String, hash: String, bytes: PackedByteArray, extra: Dictionary, to_pid: int = -1) -> bool:
 	var count := maxi(1, int(ceil(float(bytes.size()) / CHUNK_BYTES)))
 	if _is_text_path(rel):
 		print("[Collab TX][files] blob kind=%s rel=%s hash=%s bytes=%d chunks=%d destination=%s" % [
@@ -707,36 +776,68 @@ func _send_blob(kind: String, rel: String, hash: String, bytes: PackedByteArray,
 		])
 	var head := {"t": kind, "rel": rel, "hash": hash, "size": bytes.size(), "count": count}
 	head.merge(extra)
-	_deliver(to_pid, head)
+	if not _deliver(to_pid, head):
+		return false
 	for i in count:
 		var chunk := bytes.slice(i * CHUNK_BYTES, mini((i + 1) * CHUNK_BYTES, bytes.size()))
-		_deliver(to_pid, {"t": "file_chunk", "rel": rel, "hash": hash, "i": i, "data": chunk})
+		if not _deliver(to_pid, {"t": "file_chunk", "rel": rel, "hash": hash, "i": i, "data": chunk}):
+			return false
+	return true
 
 
-func _deliver(to_pid: int, msg: Dictionary) -> void:
+func _deliver(to_pid: int, msg: Dictionary) -> bool:
 	if to_pid < 0:
-		session.send(msg, true)
-	else:
-		session.deliver(to_pid, msg, true)
+		return session.send(msg, true)
+	session.deliver(to_pid, msg, true)
+	return true
 
 
-func _begin_incoming(key: String, head: Dictionary, from_pid: int) -> void:
+func _begin_incoming(key: String, head: Dictionary, from_pid: int) -> bool:
+	var rel := String(head.get("rel", ""))
+	var hash := String(head.get("hash", ""))
+	var size := int(head.get("size", -1))
+	var count := int(head.get("count", -1))
+	var expected_count := maxi(1, int(ceil(float(size) / CHUNK_BYTES))) if size >= 0 else -1
+	if not _safe_rel(rel) or hash.length() != 64 or size < 0 or size > max_file_bytes or count != expected_count:
+		_incoming.erase(key)
+		Log.warn("files", "Rejected malformed transfer header for %s" % rel)
+		if String(head.get("t", "")) == "file_put" and session != null and session.is_host:
+			session.deliver(from_pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "rejected", "reason": "malformed transfer"})
+		return false
 	_incoming[key] = {"head": head, "chunks": {}, "from": from_pid, "got": 0, "started": Util.now_ms()}
+	return true
 
 
 func _on_chunk(m: Dictionary, from_pid: int) -> void:
 	var key := String(m.get("rel", "")) + "|" + String(m.get("hash", ""))
 	var inc: Variant = _incoming.get(key)
-	if inc == null:
+	if inc == null or int(inc.get("from", -1)) != from_pid:
 		return
-	if not inc.chunks.has(int(m.get("i", 0))):
-		inc.chunks[int(m.get("i", 0))] = m.get("data", PackedByteArray())
+	var index := int(m.get("i", -1))
+	var data: Variant = m.get("data")
+	if index < 0 or index >= int(inc.head.get("count", 0)) or not data is PackedByteArray or data.size() > CHUNK_BYTES:
+		_incoming.erase(key)
+		Log.warn("files", "Rejected malformed file chunk for %s" % String(m.get("rel", "")))
+		if String(inc.head.get("t", "")) == "file_put" and session != null and session.is_host:
+			session.deliver(from_pid, {
+				"t": "file_result", "rel": String(inc.head.get("rel", "")), "hash": String(inc.head.get("hash", "")),
+				"status": "rejected", "reason": "malformed chunk",
+			})
+		return
+	if not inc.chunks.has(index):
+		inc.chunks[index] = data
 		inc.got += 1
 	if inc.got >= int(inc.head.get("count", 1)):
 		_incoming.erase(key)
 		var bytes := PackedByteArray()
 		for i in int(inc.head.get("count", 1)):
 			bytes.append_array(inc.chunks.get(i, PackedByteArray()))
+		if bytes.size() != int(inc.head.get("size", -1)):
+			Log.error("files", "%s arrived with the wrong byte count; ignoring" % String(inc.head.get("rel", "")))
+			return
+		if bytes.size() > max_file_bytes:
+			Log.error("files", "%s exceeded the transfer size limit; ignoring" % String(inc.head.get("rel", "")))
+			return
 		_on_blob_complete(inc.head, bytes, from_pid)
 
 
@@ -745,8 +846,9 @@ func _on_blob_complete(head: Dictionary, bytes: PackedByteArray, from_pid: int) 
 	var hash := String(head.get("hash", ""))
 	if Util.sha256_bytes(bytes) != hash:
 		Log.error("files", "%s arrived corrupted (checksum mismatch); ignoring" % rel)
-		_inflight.erase(rel)
 		_pending_pulls.erase(rel)
+		if String(head.get("t", "")) == "file_put" and session != null and session.is_host:
+			session.deliver(from_pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "rejected", "reason": "corrupt transfer"})
 		return
 	if String(head.get("t", "")) == "file_put":
 		_host_receive_put(from_pid, head, bytes)
@@ -775,7 +877,8 @@ func on_message(m: Dictionary) -> void:
 			if not _pending_pulls.has(file_rel):
 				Log.debug("files", "Ignoring an unsolicited or stale transfer of %s" % file_rel)
 				return
-			_begin_incoming(file_rel + "|" + String(m.get("hash", "")), m, 1)
+			if not _begin_incoming(file_rel + "|" + String(m.get("hash", "")), m, 1):
+				_pending_pulls.erase(file_rel)
 		"file_chunk":
 			_on_chunk(m, 1)
 		"file_missing":
@@ -788,6 +891,8 @@ func on_message(m: Dictionary) -> void:
 			_on_remote_changed(String(m.get("rel", "")), String(m.get("hash", "")))
 		"file_deleted":
 			_on_remote_deleted(String(m.get("rel", "")))
+		"file_resolved":
+			_on_file_resolved(String(m.get("rel", "")), String(m.get("hash", "")))
 		"file_dir_created":
 			_apply_remote_dirs_created(m.get("dirs", []), bool(m.get("recreated", false)))
 		"file_dir_deleted":
@@ -802,6 +907,10 @@ func session_started() -> void:
 			base[rel] = String(_cache[rel].h)
 		_mark_dirty()
 		return
+	if not conflicts.is_empty():
+		conflicts.clear()
+		_mark_dirty()
+		conflicts_changed.emit()
 	if scan_complete:
 		request_plan()
 
@@ -811,11 +920,16 @@ func session_lost() -> void:
 	_pending_pulls.clear()
 	_incoming.clear()
 	_queue.clear()
+	_waiting_on_host.clear()
 	plan_running = false
 
 
 func session_resumed() -> void:
 	_enter()
+	if not session.is_host and not conflicts.is_empty():
+		conflicts.clear()
+		_mark_dirty()
+		conflicts_changed.emit()
 	if scan_complete and not session.is_host:
 		request_plan()
 
@@ -1015,15 +1129,26 @@ func _on_remote_deleted(rel: String) -> void:
 
 
 func _apply_delete(rel: String, why: String) -> void:
+	var abs_path := Util.rel_to_abs(rel)
+	if not FileAccess.file_exists(abs_path):
+		base.erase(rel)
+		_cache.erase(rel)
+		_mark_dirty()
+		return
 	var saved := Util.backup_project_file(rel, "deleted")
-	var err := DirAccess.remove_absolute(Util.rel_to_abs(rel))
+	if saved.is_empty():
+		Log.error("files", "Could not back up %s before deletion; the file was kept" % rel)
+		return
+	var err := DirAccess.remove_absolute(abs_path)
+	if err != OK:
+		Log.error("files", "Could not delete %s: %s; the shared state was kept" % [rel, error_string(err)])
+		return
 	base.erase(rel)
 	_cache.erase(rel)
 	_mark_dirty()
 	_stats.deleted += 1
 	Log.info("files", "Deleted %s (%s)%s" % [rel, why, "; backup: " + saved.get_file() if not saved.is_empty() else ""])
-	if err == OK:
-		files_written.emit([Util.rel_to_res(rel)])
+	files_written.emit([Util.rel_to_res(rel)])
 
 
 func _client_receive_file(head: Dictionary, bytes: PackedByteArray) -> void:
@@ -1044,7 +1169,8 @@ func _client_receive_file(head: Dictionary, bytes: PackedByteArray) -> void:
 		Log.debug("files", "Stored the host's version of %s for the conflict choice" % rel)
 		return
 	if _is_busy(rel):
-		Log.debug("files", "Dropped %s: it became busy" % rel)
+		_was_busy[rel] = {"hash": hash, "bytes": bytes, "purpose": purpose, "deleted": false}
+		Log.debug("files", "Deferred %s: it became busy during transfer" % rel)
 		return
 	if purpose == "force":
 		_write_pulled(rel, hash, bytes)
@@ -1068,7 +1194,10 @@ func _write_pulled(rel: String, hash: String, bytes: PackedByteArray) -> void:
 		rel, old_hash, hash, bytes.size(),
 	])
 	if FileAccess.file_exists(abs_path) and local_hash(rel) != hash:
-		Util.backup_project_file(rel, "replaced by the host's version")
+		var saved := Util.backup_project_file(rel, "replaced by the host's version")
+		if saved.is_empty():
+			Log.error("files", "Could not back up %s before replacement; the local file was kept" % rel)
+			return
 	var err := Util.write_bytes_atomic(abs_path, bytes)
 	if err != OK:
 		print("[Collab RX][files] DISK-WRITE FAILED rel=%s error=%s" % [rel, error_string(err)])
@@ -1109,7 +1238,11 @@ func _merge_with(rel: String, local_h: String, host_h: String, base_h: String, h
 				Log.info("files", "%s: your edits and the host's edits were merged automatically" % rel)
 				_push(rel, mh, host_h)
 				return
-	_hold_conflict(rel, local_h, host_h, base_h)
+	if session.is_host:
+		_hold_conflict(rel, local_h, host_h, base_h)
+	else:
+		_waiting_on_host[rel] = local_h
+		_push(rel, local_h, base_h)
 
 
 func _hold_conflict(rel: String, local_h: String, host_h: String, base_h: String) -> void:
@@ -1126,21 +1259,27 @@ func _on_result(m: Dictionary) -> void:
 	_inflight.erase(rel)
 	match String(m.get("status", "")):
 		"accepted":
+			_waiting_on_host.erase(rel)
 			base[rel] = hash
 			_stats.pushed += 1
 			_mark_dirty()
 			Log.info("files", "The host accepted %s" % rel)
 		"merged":
+			_waiting_on_host.erase(rel)
 			Log.info("files", "The host merged your %s with a newer version; fetching the result" % rel)
 			_stats.merged += 1
 		"conflict":
-			_hold_conflict(rel, hash, String(m.get("host", "")), String(m.get("base", "")))
-			if not String(m.get("host", "")).is_empty():
-				_request_pull(rel, String(m.get("host", "")), "conflict")
+			_waiting_on_host.erase(rel)
+			_waiting_on_host[rel] = hash
+			Log.warn("files", "The host is deciding the conflicting version of %s" % rel)
+		"awaiting_host":
+			_waiting_on_host[rel] = hash
+			Log.info("files", "The host is reviewing your proposed version of %s" % rel)
 		"busy":
-			_deferred[rel] = true
-			Log.info("files", "%s is open live on the host; will retry when it closes" % rel)
+			_waiting_on_host[rel] = hash
+			Log.info("files", "%s is open live on the host; the host will apply it when that editor closes" % rel)
 		"rejected":
+			_waiting_on_host.erase(rel)
 			Log.warn("files", "The host rejected %s: %s" % [rel, String(m.get("reason", ""))])
 
 
@@ -1148,48 +1287,130 @@ func _on_result(m: Dictionary) -> void:
 
 func held_list() -> Array:
 	var out := []
+	if not session.is_host:
+		return out
 	for rel in conflicts:
 		var c: Dictionary = conflicts[rel]
-		out.append({"kind": "file", "rel": rel, "text": c.get("text", false)})
+		out.append({
+			"kind": "file", "rel": rel, "text": c.get("text", false),
+			"host_side": bool(c.get("host_side", false)), "request_name": String(c.get("request_name", "client")),
+		})
 	return out
 
 
 func resolve(rel: String, choice: String) -> bool:
 	_enter()
+	if not session.is_host:
+		Log.warn("files", "Only the host can resolve %s" % rel)
+		return false
 	var c: Variant = conflicts.get(rel)
 	if c == null:
 		return false
 	var abs_path := Util.rel_to_abs(rel)
+	var final_hash := ""
+	var final_bytes := PackedByteArray()
+	var local_text: Variant = null
+	var host_text: Variant = null
+	var base_text: Variant = null
+	if bool(c.get("host_side", false)):
+		local_text = _blob_bytes(String(c.local))
+		host_text = _blob_bytes(String(c.host))
+		base_text = _blob_bytes(String(c.base))
 	match choice:
 		"mine":
-			conflicts.erase(rel)
-			if _online():
-				_push(rel, local_hash(rel), String(c.host))
-			Log.info("files", "Kept your version of %s; sending it to the host" % rel)
+			if host_text is PackedByteArray and local_hash(rel) != String(c.host):
+				if not _host_write(rel, host_text, "host kept its conflicting version"):
+					return false
+			final_hash = String(c.host)
+			final_bytes = host_text if host_text is PackedByteArray else FileAccess.get_file_as_bytes(abs_path)
 		"theirs":
-			Util.backup_project_file(rel, "conflict: replaced by theirs")
-			conflicts.erase(rel)
-			_request_pull(rel, String(c.host), "force")
-			Log.info("files", "Using the host's version of %s (yours is backed up)" % rel)
-		"markers":
-			var base_text: Variant = _blob_text(String(c.base))
-			var host_text: Variant = _blob_text(String(c.host))
-			if base_text == null or host_text == null:
+			if not local_text is PackedByteArray:
+				Log.error("files", "The proposed version of %s is unavailable; keeping the conflict" % rel)
 				return false
-			Util.backup_project_file(rel, "conflict: markers")
-			var local_text := FileAccess.get_file_as_string(abs_path)
-			var r: Dictionary = Diff3.merge(String(base_text), local_text, String(host_text), "yours", "host")
-			Util.write_text_atomic(abs_path, r.text)
-			base[rel] = String(c.host)
-			conflicts.erase(rel)
-			_cache.erase(rel)
-			files_written.emit([Util.rel_to_res(rel)])
-			Log.info("files", "Wrote %s with conflict markers; fix it and save to share the result" % rel)
+			if not _host_write(rel, local_text, "host accepted peer proposal"):
+				return false
+			final_hash = String(c.local)
+			final_bytes = local_text
+		"markers":
+			if not base_text is PackedByteArray or not host_text is PackedByteArray or not local_text is PackedByteArray:
+				return false
+			var r: Dictionary = Diff3.merge(
+				base_text.get_string_from_utf8(), host_text.get_string_from_utf8(),
+				local_text.get_string_from_utf8(), "host", String(c.get("request_name", "client"))
+			)
+			var merged := String(r.text).to_utf8_buffer()
+			if not _host_write(rel, merged, "host wrote conflict markers"):
+				return false
+			final_hash = Util.sha256_bytes(merged)
+			final_bytes = merged
 		_:
 			return false
+	conflicts.erase(rel)
+	_host_publish_live_resolution(rel, final_bytes)
+	if final_hash.is_empty():
+		base.erase(rel)
+		_cache.erase(rel)
+	else:
+		base[rel] = final_hash
+		_cache[rel] = {"m": FileAccess.get_modified_time(abs_path), "h": final_hash, "s": FileAccess.get_file_as_bytes(abs_path).size()}
 	_mark_dirty()
+	session.broadcast({"t": "file_resolved", "rel": rel, "hash": final_hash, "by": session.my_uid}, 1, true)
+	Log.info("files", "Host resolved %s with choice '%s'" % [rel, choice])
+	session.notice.emit("Host resolution for %s: %s version." % [rel.get_file(), choice], 0)
 	conflicts_changed.emit()
 	return true
+
+
+func _on_file_resolved(rel: String, hash: String) -> void:
+	if not _safe_rel(rel) or session.is_host:
+		return
+	var resolution_message: String = (
+		"The host rejected %s; it is being removed from this copy." % rel.get_file()
+		if hash.is_empty()
+		else "The host resolved %s; adopting the authoritative version." % rel.get_file()
+	)
+	session.notice.emit(resolution_message, 0)
+	_waiting_on_host.erase(rel)
+	_pending_pulls.erase(rel)
+	for key in _incoming.keys():
+		if String(key).begins_with(rel + "|"):
+			_incoming.erase(key)
+	if hash.is_empty():
+		if _is_busy(rel):
+			_was_busy[rel] = {"hash": "", "deleted": true, "force": true}
+			return
+		_apply_delete(rel, "host rejected the proposed path")
+		return
+	if _is_busy(rel):
+		_was_busy[rel] = {"hash": hash, "force": true, "deleted": false}
+		return
+	if local_hash(rel) == hash:
+		base[rel] = hash
+		_mark_dirty()
+		return
+	_request_pull(rel, hash, "force")
+
+
+func _host_publish_live_resolution(rel: String, bytes: PackedByteArray) -> void:
+	var doc = session.docs.texts.get(Util.rel_to_res(rel))
+	if doc == null or doc.watchers.is_empty() or not _is_text_path(rel):
+		return
+	var target := Util.norm_text(bytes.get_string_from_utf8())
+	if target == doc.text:
+		return
+	var op: RefCounted = OT.diff_lines(doc.text, target)
+	_live_cseq += 1
+	var transformed: RefCounted = doc.receive(doc.rev, op, session.my_uid, _live_cseq, "file")
+	if transformed == null:
+		Log.error("files", "Could not apply the host's resolution of %s to its live document" % rel)
+		return
+	var out := {
+		"t": "tx_op", "path": doc.path, "by": session.my_uid, "cid": "file", "cseq": _live_cseq,
+		"op": transformed.to_array(), "rev": doc.rev,
+	}
+	for watcher in doc.watchers:
+		session.deliver(watcher, out)
+	session.docs.text_doc_changed.emit(doc.path)
 
 
 # --- host side ----------------------------------------------------------------------------------------------------------------
@@ -1304,7 +1525,11 @@ func _host_serve(pid: int, rel: String) -> void:
 	if not _safe_rel(rel) or not FileAccess.file_exists(Util.rel_to_abs(rel)):
 		session.deliver(pid, {"t": "file_missing", "rel": rel})
 		return
-	var bytes := FileAccess.get_file_as_bytes(Util.rel_to_abs(rel))
+	var abs_path := Util.rel_to_abs(rel)
+	var bytes := FileAccess.get_file_as_bytes(abs_path)
+	if bytes.size() > max_file_bytes:
+		session.deliver(pid, {"t": "file_missing", "rel": rel, "reason": "too large"})
+		return
 	var hash := Util.sha256_bytes(bytes)
 	_remember_blob(rel, hash, bytes)
 	_send_blob("file_data", rel, hash, bytes, {}, pid)
@@ -1323,11 +1548,20 @@ func _host_receive_put(pid: int, head: Dictionary, bytes: PackedByteArray) -> vo
 		return
 	var res_path := Util.rel_to_res(rel)
 	if _is_busy(rel) and rel.get_extension().to_lower() in SCENE_EXTS:
+		_host_pending_puts[rel + "|" + str(pid)] = {
+			"pid": pid, "rel": rel, "uid": String(session.peers.get(pid, {}).get("uid", "")), "head": head, "bytes": bytes,
+		}
 		session.deliver(pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "busy"})
 		return
 	var live_doc: Variant = session.docs.texts.get(res_path)
 	if live_doc != null and not live_doc.watchers.is_empty() and _is_text_path(rel):
 		var verdict := _host_apply_to_live_doc(rel, hash, base_h, bytes, live_doc, who)
+		if String(verdict.get("status", "")) == "conflict":
+			_host_hold_conflict(
+				pid, rel, hash, String(verdict.get("host", local_hash(rel))), base_h, bytes,
+				verdict.get("host_bytes")
+			)
+			return
 		verdict["t"] = "file_result"
 		verdict["rel"] = rel
 		verdict["hash"] = hash
@@ -1339,6 +1573,9 @@ func _host_receive_put(pid: int, head: Dictionary, bytes: PackedByteArray) -> vo
 		base[rel] = hash
 		_mark_dirty()
 		session.deliver(pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "accepted"})
+		return
+	if hh.is_empty() and base_h.is_empty():
+		_host_hold_conflict(pid, rel, hash, "", base_h, bytes)
 		return
 	var fast_forward := hh == base_h
 	if not fast_forward:
@@ -1354,8 +1591,7 @@ func _host_receive_put(pid: int, head: Dictionary, bytes: PackedByteArray) -> vo
 					session.broadcast({"t": "file_changed", "rel": rel, "hash": mh, "by": session.my_uid}, 1, true)
 					Log.info("files", "Merged %s's edit of %s with a newer version on the host" % [who, rel])
 					return
-		Log.warn("files", "%s's change to %s conflicts with a newer version here; it was NOT applied" % [who, rel])
-		session.deliver(pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "conflict", "host": hh, "base": base_h})
+		_host_hold_conflict(pid, rel, hash, hh, base_h, bytes)
 		return
 	if not _host_write(rel, bytes, "update from %s" % who):
 		session.deliver(pid, {"t": "file_result", "rel": rel, "hash": hash, "status": "rejected", "reason": "write failed"})
@@ -1373,8 +1609,10 @@ func _host_apply_to_live_doc(rel: String, hash: String, base_h: String, bytes: P
 	var pushed := Util.norm_text(bytes.get_string_from_utf8())
 	if pushed == doc.text:
 		return {"status": "accepted"}
+	var live_bytes := String(doc.text).to_utf8_buffer()
+	var live_hash := Util.sha256_bytes(live_bytes)
 	var base_text: Variant = _blob_text(base_h)
-	var conflict := {"status": "conflict", "host": local_hash(rel), "base": base_h}
+	var conflict := {"status": "conflict", "host": live_hash, "host_bytes": live_bytes, "base": base_h}
 	if base_text == null:
 		return conflict
 	var r: Dictionary = Diff3.merge(Util.norm_text(String(base_text)), doc.text, pushed, "live", who)
@@ -1391,13 +1629,31 @@ func _host_apply_to_live_doc(rel: String, hash: String, base_h: String, bytes: P
 		session.deliver(w, out)
 	session.docs.text_doc_changed.emit(doc.path)
 	Log.info("files", "%s's change to %s was merged into the live document" % [who, rel])
-	return {"status": "accepted" if String(r.text) == pushed else "merged"}
+	return {"status": "accepted"}
+
+
+func _host_hold_conflict(pid: int, rel: String, local_h: String, host_h: String, base_h: String, bytes: PackedByteArray, host_blob: Variant = null) -> void:
+	_remember_blob_any(local_h, bytes)
+	var host_bytes: PackedByteArray = host_blob if host_blob is PackedByteArray else FileAccess.get_file_as_bytes(Util.rel_to_abs(rel))
+	_remember_blob_any(host_h, host_bytes)
+	conflicts[rel] = {
+		"rel": rel, "local": local_h, "host": host_h, "base": base_h, "text": _is_text_path(rel),
+		"host_side": true, "request_pid": pid, "request_uid": String(session.peers.get(pid, {}).get("uid", "")),
+		"request_name": session.peer_name(pid),
+	}
+	_mark_dirty()
+	session.deliver(pid, {"t": "file_result", "rel": rel, "hash": local_h, "status": "awaiting_host"})
+	Log.warn("files", "%s proposed a conflicting %s; the host must choose what happens" % [session.peer_name(pid), rel])
+	session.notice.emit("%s changed %s while it also changed here. Resolve it in the Conflicts tab." % [session.peer_name(pid), rel.get_file()], 1)
+	conflicts_changed.emit()
 
 
 func _host_write(rel: String, bytes: PackedByteArray, why: String) -> bool:
 	var abs_path := Util.rel_to_abs(rel)
 	if FileAccess.file_exists(abs_path):
-		Util.backup_project_file(rel, why)
+		if Util.backup_project_file(rel, why).is_empty():
+			Log.error("files", "Could not back up %s before writing; the host's file was kept" % rel)
+			return false
 	var err := Util.write_bytes_atomic(abs_path, bytes)
 	if err != OK:
 		Log.error("files", "Could not write %s: %s" % [rel, error_string(err)])
@@ -1413,7 +1669,10 @@ func _host_write(rel: String, bytes: PackedByteArray, why: String) -> bool:
 
 
 func _host_delete(pid: int, uid: String, rel: String, base_h: String) -> void:
-	if not _safe_rel(rel) or _is_busy(rel):
+	if not _safe_rel(rel):
+		return
+	if _is_busy(rel):
+		_host_pending_deletes[rel + "|" + str(pid)] = {"pid": pid, "rel": rel, "uid": uid, "base": base_h}
 		return
 	var hh := local_hash(rel)
 	if hh.is_empty():
@@ -1421,9 +1680,16 @@ func _host_delete(pid: int, uid: String, rel: String, base_h: String) -> void:
 		return
 	if hh != base_h:
 		Log.warn("files", "%s asked to delete %s but it changed on the host since: kept" % [session.peer_name(pid), rel])
+		session.deliver(pid, {"t": "file_changed", "rel": rel, "hash": hh, "by": session.my_uid}, true)
 		return
-	Util.backup_project_file(rel, "deleted by " + session.peer_name(pid))
-	DirAccess.remove_absolute(Util.rel_to_abs(rel))
+	var who: String = session.peer_name(pid)
+	if Util.backup_project_file(rel, "deleted by " + who).is_empty():
+		Log.error("files", "Could not back up %s before deletion; the host's file was kept" % rel)
+		return
+	var remove_err := DirAccess.remove_absolute(Util.rel_to_abs(rel))
+	if remove_err != OK:
+		Log.error("files", "Could not delete %s: %s; the host's shared state was kept" % [rel, error_string(remove_err)])
+		return
 	base.erase(rel)
 	_cache.erase(rel)
 	_mark_dirty()
@@ -1431,4 +1697,4 @@ func _host_delete(pid: int, uid: String, rel: String, base_h: String) -> void:
 	for other in session.peers:
 		if other != pid and other != 1:
 			session.deliver(other, {"t": "file_deleted", "rel": rel, "by": uid})
-	Log.info("files", "Deleted %s at %s's request (backup kept)" % [rel, session.peer_name(pid)])
+	Log.info("files", "Deleted %s at %s's request (backup kept)" % [rel, who])

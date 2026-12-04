@@ -12,6 +12,11 @@ signal scene_conflict_chosen(scene_path: String, key: String, use_mine: bool)
 signal file_conflict_chosen(rel: String, choice: String)
 signal settings_changed(settings: Dictionary)
 signal join_peer_requested(pid: int)
+signal reconnect_requested()
+signal script_control_requested()
+signal script_comment_requested(text: String)
+signal follow_peer_requested(pid: int)
+signal ping_peer_requested(pid: int)
 
 const LEVEL_COLORS := ["#8a8f98", "#d8dee9", "#ffcc66", "#ff6b6b"]
 
@@ -25,6 +30,11 @@ var _address: LineEdit
 var _host_btn: Button
 var _join_btn: Button
 var _leave_btn: Button
+var _reconnect_btn: Button
+var _script_control_status: Label
+var _script_control_btn: Button
+var _comment_edit: LineEdit
+var _comment_btn: Button
 var _lan_hint: Label
 var _peers: VBoxContainer
 var _peer_search: LineEdit
@@ -42,6 +52,9 @@ var _invite_button: Button
 var _lan_addresses: Array[String] = []
 var _loading := false
 var _info: Label
+var _activity_view: RichTextLabel
+var _activity_lines := 0
+var _following_pid := 0
 
 
 func _init() -> void:
@@ -71,10 +84,12 @@ func _build() -> void:
 	add_child(_tabs)
 	_tabs.add_child(_build_session_tab())
 	_tabs.add_child(_build_conflicts_tab())
+	_tabs.add_child(_build_activity_tab())
 	_tabs.add_child(_build_log_tab())
 	_tabs.set_tab_title(0, "Session")
 	_tabs.set_tab_title(1, "Conflicts")
-	_tabs.set_tab_title(2, "Log")
+	_tabs.set_tab_title(2, "Activity")
+	_tabs.set_tab_title(3, "Log")
 
 
 func _row(label_text: String, control: Control) -> HBoxContainer:
@@ -141,6 +156,32 @@ func _build_session_tab() -> Control:
 	_leave_btn.disabled = true
 	_leave_btn.pressed.connect(func(): leave_requested.emit())
 	box.add_child(_leave_btn)
+	_reconnect_btn = Button.new()
+	_reconnect_btn.text = "Reconnect now"
+	_reconnect_btn.disabled = true
+	_reconnect_btn.pressed.connect(func(): reconnect_requested.emit())
+	box.add_child(_reconnect_btn)
+	box.add_child(HSeparator.new())
+	_script_control_status = Label.new()
+	_script_control_status.text = "Open a script to join its live session."
+	_script_control_status.autowrap_mode = TextServer.AUTOWRAP_WORD_SMART
+	box.add_child(_script_control_status)
+	_script_control_btn = Button.new()
+	_script_control_btn.text = "Request script control"
+	_script_control_btn.disabled = true
+	_script_control_btn.pressed.connect(func(): script_control_requested.emit())
+	box.add_child(_script_control_btn)
+	var comment_row := HBoxContainer.new()
+	_comment_edit = LineEdit.new()
+	_comment_edit.placeholder_text = "Comment on this line..."
+	_comment_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
+	_comment_edit.text_submitted.connect(func(text): _emit_comment(text))
+	_comment_btn = Button.new()
+	_comment_btn.text = "Comment"
+	_comment_btn.pressed.connect(func(): _emit_comment(_comment_edit.text))
+	comment_row.add_child(_comment_edit)
+	comment_row.add_child(_comment_btn)
+	box.add_child(comment_row)
 	box.add_child(HSeparator.new())
 	var peers_title := Label.new()
 	peers_title.text = "People in this session"
@@ -193,6 +234,18 @@ func _build_conflicts_tab() -> Control:
 	_conflict_box.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	scroll.add_child(_conflict_box)
 	return scroll
+
+
+func _build_activity_tab() -> Control:
+	var box := VBoxContainer.new()
+	box.name = "Activity"
+	_activity_view = RichTextLabel.new()
+	_activity_view.bbcode_enabled = true
+	_activity_view.scroll_following = true
+	_activity_view.selection_enabled = true
+	_activity_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
+	box.add_child(_activity_view)
+	return box
 
 
 func _build_log_tab() -> Control:
@@ -268,10 +321,51 @@ func set_state(state: String, detail: String = "") -> void:
 	_join_btn.disabled = busy
 	_leave_btn.disabled = not busy
 	_invite_button.disabled = state != "hosting"
+	_reconnect_btn.disabled = state in ["hosting", "online", "connecting"]
+
+
+func set_script_control(owner_name: String, can_edit: bool, queue_position: int = 0) -> void:
+	_script_control_btn.disabled = can_edit
+	if can_edit:
+		_script_control_status.text = "You control the current script. Ctrl+S saves and releases it."
+		_script_control_btn.text = "You have control"
+	elif queue_position > 0:
+		_script_control_status.text = "%s controls this script. You are #%d in the control queue." % [owner_name, queue_position]
+		_script_control_btn.text = "Control requested"
+	elif not owner_name.is_empty():
+		_script_control_status.text = "%s controls this script. You are view-only." % owner_name
+		_script_control_btn.text = "Request script control"
+	else:
+		_script_control_status.text = "This script has no writer. Request control to edit it."
+		_script_control_btn.text = "Request script control"
+
+
+func set_following(pid: int) -> void:
+	_following_pid = pid
+	set_peers(_last_peers, _last_my_pid)
 
 
 func set_info(text: String) -> void:
 	_info.text = text
+
+
+func append_activity(text: String) -> void:
+	if _activity_view == null or not is_instance_valid(_activity_view) or text.is_empty():
+		return
+	var t := Time.get_datetime_dict_from_system()
+	_activity_view.append_text("[color=#8fb8ff]%02d:%02d:%02d[/color]  %s\n" % [t.hour, t.minute, t.second, text.replace("[", "[lb]")])
+	_activity_lines += 1
+	if _activity_lines > 500:
+		_activity_view.clear()
+		_activity_lines = 0
+
+
+func _emit_comment(text: String) -> void:
+	var cleaned := text.strip_edges()
+	if cleaned.is_empty():
+		return
+	script_comment_requested.emit(cleaned)
+	_comment_edit.text = ""
 
 
 func set_peers(peers: Dictionary, my_pid: int) -> void:
@@ -309,6 +403,15 @@ func set_peers(peers: Dictionary, my_pid: int) -> void:
 			jump.tooltip_text = "Open what this teammate is working on and jump to their cursor or camera."
 			jump.pressed.connect(func(): join_peer_requested.emit(int(pid)))
 			row.add_child(jump)
+		if pid != my_pid and bool(p.get("view_3d", false)):
+			var follow := Button.new()
+			follow.text = "Unfollow" if _following_pid == int(pid) else "Follow"
+			follow.pressed.connect(func(): follow_peer_requested.emit(int(pid)))
+			row.add_child(follow)
+			var ping := Button.new()
+			ping.text = "Ping camera"
+			ping.pressed.connect(func(): ping_peer_requested.emit(int(pid)))
+			row.add_child(ping)
 		_peers.add_child(row)
 	if _peers.get_child_count() == 0:
 		var empty := Label.new()
@@ -353,7 +456,12 @@ func _conflict_row(item: Dictionary) -> Control:
 		theirs.pressed.connect(func(): scene_conflict_chosen.emit(item.scene, item.key, false))
 		bar.add_child(theirs)
 	else:
-		title.text = "%s\nchanged by you and by someone else" % String(item.rel)
+		if bool(item.get("host_side", false)):
+			title.text = "%s\n%s proposed a conflicting saved version. As host, choose which version everybody uses." % [
+				String(item.rel), String(item.get("request_name", "A client"))
+			]
+		else:
+			title.text = "%s\nchanged by you and by someone else" % String(item.rel)
 		var mine2 := Button.new()
 		mine2.text = "Keep mine"
 		mine2.pressed.connect(func(): file_conflict_chosen.emit(item.rel, "mine"))

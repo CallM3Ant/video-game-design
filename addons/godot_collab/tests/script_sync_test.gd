@@ -4,6 +4,8 @@ const Session := preload("res://addons/godot_collab/core/session.gd")
 const ScriptSync := preload("res://addons/godot_collab/editor/script_sync.gd")
 const Log := preload("res://addons/godot_collab/core/log.gd")
 const Util := preload("res://addons/godot_collab/core/util.gd")
+const OT := preload("res://addons/godot_collab/core/ot.gd")
+const TextDoc := preload("res://addons/godot_collab/core/text_doc.gd")
 
 const PORT := 47933
 const SCRIPT := "res://addons/godot_collab/tests/_doc.gd"
@@ -132,6 +134,7 @@ func _run() -> void:
 	_tmp_state = ProjectSettings.globalize_path("res://").path_join(".godot").path_join("collab_test_state")
 	Util.state_dir_override = _tmp_state
 	_scenario_session_tracker_reset()
+	await _scenario_comment_anchors_and_bubbles()
 	var abs := ProjectSettings.globalize_path(SCRIPT)
 	var f := FileAccess.open(abs, FileAccess.WRITE)
 	f.store_string("extends Node\n\nfunc a():\n\tpass\n\nfunc b():\n\tpass\n")
@@ -194,6 +197,100 @@ func _scenario_session_tracker_reset() -> void:
 	_peers.erase(p)
 
 
+func _scenario_comment_anchors_and_bubbles() -> void:
+	var p := _make_peer("Commenter", false)
+	var code := _open_tab(p, SCRIPT, "alpha\nbeta line\ngamma\n")
+	root.add_child(code)
+	code.size = Vector2(800, 600)
+	p.sync._start(SCRIPT, code, false)
+	await process_frame
+
+	var old_text := code.text
+	var comment := {"id": "comment-1", "pid": 7, "name": "Commenter", "text": "Review this", "line": 1, "column": 5}
+	p.sync._script_comments[SCRIPT] = {"comment-1": comment}
+	p.sync._update_cursor_overlay(SCRIPT)
+	var doc: TextDoc = TextDoc.new(SCRIPT, old_text)
+	doc.comments["comment-1"] = comment.duplicate()
+
+	var inserted_above := OT.diff(old_text, "new line\n" + old_text)
+	p.sync._transform_comment_anchors(SCRIPT, old_text, inserted_above)
+	doc.receive(0, inserted_above, "peer", 1, "first")
+	doc.transform_comments(inserted_above, old_text)
+	_expect(comment.line == 2 and doc.comments["comment-1"].line == 2, "comment anchors follow their code line when text is inserted above")
+
+	var before_line_text := doc.text
+	var inserted_in_line := OT.diff(before_line_text, "new line\nalpha\nXYbeta line\ngamma\n")
+	p.sync._transform_comment_anchors(SCRIPT, before_line_text, inserted_in_line)
+	doc.receive(1, inserted_in_line, "peer", 2, "second")
+	doc.transform_comments(inserted_in_line, before_line_text)
+	_expect(comment.line == 2 and comment.column == 7 and doc.comments["comment-1"].column == 7, "comment anchors follow inserted characters on their line")
+
+	var overlay: ScriptSync.CursorOverlay = p.sync.trackers[SCRIPT].overlay
+	overlay.local_pid = 7
+	var second_comment := comment.duplicate()
+	second_comment["id"] = "comment-2"
+	second_comment["pid"] = 8
+	second_comment["stamp"] = 1
+	p.sync._script_comments[SCRIPT]["comment-2"] = second_comment
+	p.sync._update_cursor_overlay(SCRIPT)
+	var second_box := overlay._comment_box(second_comment)
+	var box_before := overlay._comment_box(comment)
+	_expect(absf(second_box.position.y - box_before.position.y) >= 26.0, "comments on the same line are stacked instead of covering one another")
+	var start := box_before.position + Vector2(8, 8)
+	var press := InputEventMouseButton.new()
+	press.button_index = MOUSE_BUTTON_LEFT
+	press.pressed = true
+	press.position = start
+	overlay._gui_input(press)
+	var motion := InputEventMouseMotion.new()
+	motion.position = start + Vector2(30, 20)
+	overlay._gui_input(motion)
+	var release := InputEventMouseButton.new()
+	release.button_index = MOUSE_BUTTON_LEFT
+	release.position = motion.position
+	overlay._gui_input(release)
+	var box_after := overlay._comment_box(comment)
+	_expect(box_after.position.distance_to(box_before.position + Vector2(30, 20)) < 1.0, "comment bubble can be dragged without moving its line anchor")
+	var saved_offset: Vector2 = overlay.comment_offsets["comment-1"]
+	comment.line = 1
+	var repositioned := overlay._comment_box(comment)
+	_expect(overlay.comment_offsets["comment-1"] == saved_offset and repositioned.position == overlay._comment_origin(comment) + saved_offset, "dragged bubble retains its page-relative offset when its line position changes")
+
+	var removed_ids: Array[String] = []
+	overlay.comment_remove_requested.connect(func(cid: String): removed_ids.append(cid))
+	var remove := InputEventMouseButton.new()
+	remove.button_index = MOUSE_BUTTON_RIGHT
+	remove.pressed = true
+	remove.position = repositioned.position + Vector2(8, 8)
+	overlay._gui_input(remove)
+	_expect(removed_ids == ["comment-1"], "right-clicking your comment requests its removal")
+	comment.pid = 8
+	overlay._gui_input(remove)
+	_expect(removed_ids == ["comment-1"], "right-clicking another person's comment does not remove it")
+
+	var many_lines := PackedStringArray()
+	for i in 40:
+		many_lines.append("line %d" % i)
+	code.text = "\n".join(many_lines)
+	code.size = Vector2(800, 72)
+	await process_frame
+	var old_scroll := float(code.scroll_vertical)
+	code.scroll_vertical = old_scroll + 200.0
+	await process_frame
+	overlay._process(0.0)
+	_expect(code.scroll_vertical > old_scroll and overlay.last_code_scroll_vertical == float(code.scroll_vertical), "overlay redraw tracking follows editor scrolling")
+	_expect(overlay._layout_comment_boxes().is_empty(), "comments whose anchor lines scrolled offscreen are hidden, not pinned at the top")
+	code.scroll_vertical = 0.0
+	await process_frame
+	overlay._process(0.0)
+	_expect(overlay._layout_comment_boxes().size() == 2, "offscreen comments reappear at their anchors when scrolled back")
+
+	p.sync.teardown()
+	p.session.shutdown()
+	_peers.erase(p)
+	code.free()
+
+
 func _scenario_live_typing() -> void:
 	var host := _make_peer("Hana", true)
 	host.session.start_host(PORT, "k", "Hana")
@@ -209,6 +306,9 @@ func _scenario_live_typing() -> void:
 	var ok: bool = await _pump(func(): return cole.sync.trackers.has(SCRIPT) and cole.sync.trackers[SCRIPT].ready and dana.sync.trackers[SCRIPT].ready)
 	_expect(ok, "both tabs become live")
 	_expect(ca.text == disk_text and cb.text == disk_text, "identical text needs no change")
+	_expect(not ca.editable and not cb.editable, "existing host scripts begin read-only")
+	_expect(cole.sync.request_control(SCRIPT), "the first client must request control")
+	await _pump(func(): return ca.editable and not cb.editable)
 	cole.env.current_path = SCRIPT
 	dana.env.current_path = SCRIPT
 	ca.select(2, 1, 2, 4)
@@ -230,19 +330,36 @@ func _scenario_live_typing() -> void:
 	_type(ca, 1, 0, "# new comment line\n")
 	ok = await _pump(func(): return cb.text.contains("# new comment line"))
 	_expect(ok and cb.get_caret_line() == 7 and cb.get_line(cb.get_caret_line()) == caret_text and cb.get_caret_column() == 5, "remote edit above keeps the caret on the same text: line %d col %d" % [cb.get_caret_line(), cb.get_caret_column()])
-	# Concurrent typing in the same spot and different spots converges.
-	_type(ca, 3, 0, "\t# A1\n")
+	# A viewer explicitly requests control; the owner releases before edits move to them.
+	_expect(dana.sync.request_control(SCRIPT), "a viewer can request script control")
+	await _pump(func(): return host.session.docs.texts[SCRIPT].control_queue.has(dana.session.my_pid))
+	_expect(not cb.editable, "requesting control does not enable the viewer until release")
+	_expect(cole.sync.release_control(SCRIPT), "the current writer can save and release control")
+	ok = await _pump(func(): return cb.editable and not ca.editable)
+	_expect(ok, "control transfers to the next requesting writer")
 	_type(cb, 3, 0, "\t# B1\n")
-	_type(ca, 8, 5, "AAA")
 	_type(cb, 8, 5, "BBB")
-	ok = await _pump(func(): return ca.text == cb.text and ca.text.contains("A1") and ca.text.contains("B1") and not cole.sync.trackers[SCRIPT].client.has_pending() and not dana.sync.trackers[SCRIPT].client.has_pending())
-	_expect(ok, "concurrent typing converges: " + ca.text.c_escape())
-	_expect(ca.text.contains("AAA") and ca.text.contains("BBB"), "no keystroke lost")
+	ok = await _pump(func(): return ca.text == cb.text and ca.text.contains("B1") and not dana.sync.trackers[SCRIPT].client.has_pending())
+	_expect(ok, "the transferred writer's edits reach the view-only editor: " + ca.text.c_escape())
+	_expect(ca.text.contains("BBB"), "the new owner's keystrokes survive")
 	# Deleting works too.
-	ca.select(0, 0, 0, 12)
-	ca.delete_selection()
+	cb.select(0, 0, 0, 12)
+	cb.delete_selection()
 	ok = await _pump(func(): return ca.text == cb.text)
 	_expect(ok and not cb.text.begins_with("extends Node"), "deletions sync")
+	var text_before_comment := cb.text
+	_expect(cole.sync.add_comment(SCRIPT, "Please check this line"), "a view-only peer can comment")
+	ok = await _pump(func(): return dana.sync._script_comments.get(SCRIPT, {}).size() == 1)
+	_expect(ok and cb.text == text_before_comment and dana.sync.trackers[SCRIPT].overlay.comments.size() == 1, "script comments broadcast without changing source text")
+	var comment_id := String(dana.sync._script_comments[SCRIPT].keys()[0])
+	var comment_line := int(dana.sync._script_comments[SCRIPT][comment_id].line)
+	_type(cb, 0, 0, "# anchor shift\n")
+	ok = await _pump(func():
+		var host_comment: Dictionary = host.session.docs.texts[SCRIPT].comments.get(comment_id, {})
+		var viewer_comment: Dictionary = cole.sync._script_comments.get(SCRIPT, {}).get(comment_id, {})
+		return not host_comment.is_empty() and not viewer_comment.is_empty() and int(host_comment.line) == comment_line + 1 and int(viewer_comment.line) == comment_line + 1
+	)
+	_expect(ok, "the host and every viewer move comment anchors with inserted text")
 	# A third reader joining late gets the current text.
 	var late_code := CodeEdit.new()
 	late_code.text = disk_text
@@ -251,6 +368,12 @@ func _scenario_live_typing() -> void:
 	var doc = host.session.docs.texts[SCRIPT]
 	_expect(doc.text == ca.text, "the host's document equals what the editors show")
 	await _settle(300)
+	var save_event := InputEventKey.new()
+	save_event.pressed = true
+	save_event.keycode = KEY_S
+	save_event.ctrl_pressed = true
+	dana.sync._on_gui_input(save_event, dana.sync.trackers[SCRIPT])
+	await _pump(func(): return host.session.docs.texts[SCRIPT].owner_pid == 0)
 	var sent: int = cole.sync._ops_sent + dana.sync._ops_sent
 	await _settle(300)
 	_expect(cole.sync._ops_sent + dana.sync._ops_sent == sent, "no echo once everybody agrees")
@@ -262,27 +385,30 @@ func _scenario_offline_typing() -> void:
 	var dana: Peer = _peers[2]
 	var ca: CodeEdit = cole.codes[SCRIPT]
 	var cb: CodeEdit = dana.codes[SCRIPT]
+	_expect(cole.sync.request_control(SCRIPT), "a reconnect scenario starts with an explicit control request")
+	await _pump(func(): return ca.editable)
 	cole.session.leave()
 	await _settle(100)
 	cole.sync.session_lost()
-	# While Cole is away: Cole types at the top, Dana types at the bottom.
-	_type(ca, 0, 0, "# offline note from cole\n")
+	_expect(not ca.editable, "a disconnected client becomes view-only")
+	_expect(dana.sync.request_control(SCRIPT), "the remaining viewer requests control after disconnect")
+	await _pump(func(): return cb.editable)
 	_type(cb, cb.get_line_count() - 1, 0, "# dana wrote this while cole was away\n")
 	await _settle(200)
-	_expect(not cb.text.contains("offline note"), "offline typing stays local while apart")
+	_expect(not ca.text.contains("dana wrote this"), "the disconnected viewer does not receive live updates")
 	await _connect(cole)
-	var ok: bool = await _pump(func(): return ca.text == cb.text and ca.text.contains("offline note") and ca.text.contains("dana wrote this"))
-	_expect(ok, "offline typing and the host's newer text merge on reconnect: " + ca.text.c_escape())
+	var ok: bool = await _pump(func(): return ca.text == cb.text and ca.text.contains("dana wrote this") and not ca.editable)
+	_expect(ok, "the reconnecting client adopts the host script and remains view-only")
 	var doc = host.session.docs.texts[SCRIPT]
 	_expect(doc.text == ca.text, "document equals the merged text")
 
 
 func _scenario_host_disk() -> void:
 	var host: Peer = _peers[0]
-	var cole: Peer = _peers[1]
-	var ca: CodeEdit = cole.codes[SCRIPT]
+	var dana: Peer = _peers[2]
+	var cb: CodeEdit = dana.codes[SCRIPT]
 	# Nobody has a tab open on the host, so the host writes the live text to its own disk.
-	_type(ca, 0, 0, "# written through to the host's disk\n")
+	_type(cb, 0, 0, "# written through to the host's disk\n")
 	var abs := ProjectSettings.globalize_path(SCRIPT)
 	var ok: bool = await _pump(func(): return FileAccess.get_file_as_string(abs).contains("written through to the host's disk"), 4.0)
 	_expect(ok, "the host persists live text for files it has no tab for")
@@ -297,10 +423,10 @@ func _scenario_first_sync_and_new_file() -> void:
 	var abs := ProjectSettings.globalize_path(SCRIPT)
 	var host_text: String = host.session.docs.texts[SCRIPT].text
 	var eve_code := _open_tab(eve, SCRIPT, host_text + "# eve's unsaved work\n")
-	var ok: bool = await _pump(func(): return eve.sync.trackers.has(SCRIPT) and eve.sync.trackers[SCRIPT].ready and eve_code.text.contains("eve's unsaved work"))
-	_expect(ok, "unsaved edits survive a first sync and are merged into the live document")
-	ok = await _pump(func(): return host.session.docs.texts[SCRIPT].text.contains("eve's unsaved work"))
-	_expect(ok, "first-sync unsaved edits are shared back to the host")
+	var ok: bool = await _pump(func(): return eve.sync.trackers.has(SCRIPT) and eve.sync.trackers[SCRIPT].ready)
+	_expect(ok and not eve_code.editable and eve_code.text == host_text, "a first-sync viewer is replaced by the host's exact script buffer")
+	ok = await _pump(func(): return host.session.docs.texts[SCRIPT].text == host_text)
+	_expect(ok, "view-only first-sync buffers cannot alter the host document")
 	# A brand-new file typed in an editor becomes a document on the host.
 	var new_code := _open_tab(eve, NEWFILE, "extends Node\n# brand new\n")
 	await _pump(func(): return eve.sync.trackers.has(NEWFILE) and eve.sync.trackers[NEWFILE].ready)
@@ -324,9 +450,9 @@ func _scenario_first_sync_preserves_unsaved_delete() -> void:
 	await _connect(friend)
 	var local := "extends Node\n# my unsaved edit\n"
 	var code := _open_tab(friend, FIRST_SYNC, local)
-	var ok: bool = await _pump(func(): return friend.sync.trackers.has(FIRST_SYNC) and friend.sync.trackers[FIRST_SYNC].ready and not friend.sync.trackers[FIRST_SYNC].client.has_pending() and code.text == local)
-	_expect(ok, "a stale saved line deleted locally is not reintroduced on first sync")
-	_expect(host.session.docs.texts.has(FIRST_SYNC) and host.session.docs.texts[FIRST_SYNC].text == local, "the live document converges to the merged first-sync buffer")
+	var ok: bool = await _pump(func(): return friend.sync.trackers.has(FIRST_SYNC) and friend.sync.trackers[FIRST_SYNC].ready and not friend.sync.trackers[FIRST_SYNC].client.has_pending() and code.text == base)
+	_expect(ok and not code.editable and host.session.docs.texts.has(FIRST_SYNC) and host.session.docs.texts[FIRST_SYNC].text == base, "an existing host script replaces a stale unsaved first-sync buffer")
+	_expect(host.session.docs.texts[FIRST_SYNC].text == base, "view-only first sync cannot alter the host script")
 	friend.sync.teardown()
 	friend.session.shutdown()
 	code.free()
@@ -348,6 +474,8 @@ func _scenario_stale_disk_reload_is_not_sent() -> void:
 		return friend.sync.trackers.has(STALE_RELOAD) and friend.sync.trackers[STALE_RELOAD].ready
 	)
 	_expect(ok, "the script is live before simulating an editor disk reload")
+	_expect(friend.sync.request_control(STALE_RELOAD), "the test writer requests control of the existing script")
+	await _pump(func(): return code.editable)
 
 	_type(code, 1, code.get_line(1).length(), "# unsaved live edit\n")
 	var live_text := code.text

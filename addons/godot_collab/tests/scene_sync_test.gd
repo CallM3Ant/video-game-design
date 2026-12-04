@@ -357,17 +357,13 @@ func _scenario_offline_merge() -> void:
 	_expect(cole.scene_node("Mesh").rotation.is_equal_approx(Vector3(0, 2, 0)), "host's newer edit arrived (rotation)")
 	_expect(host.scene_node("Mesh").scale == Vector3(4, 4, 4), "offline edit that nobody else touched reached the host (scale)")
 	var held: Array = cole.sync.held_list()
-	_expect(held.size() == 1 and held[0].prop == "position", "only the property both sides changed is held: " + str(held))
-	_expect(cole.scene_node("Other").position == Vector3(-100, 0, 0), "held property keeps the local value meanwhile")
-	_expect(host.scene_node("Other").position == Vector3(100, 0, 0), "held property is not pushed to the host")
-	var ops_before: int = cole.sync._ops_sent
-	await _settle(300)
-	_expect(cole.sync._ops_sent == ops_before, "a held property is not re-sent")
-	# Resolve with "use theirs".
-	if not held.is_empty():
-		_expect(cole.sync.resolve_held(SCENE, held[0].key, false), "resolve with theirs")
-	await _settle(200)
-	_expect(cole.scene_node("Other").position == Vector3(100, 0, 0) and host.scene_node("Other").position == Vector3(100, 0, 0), "use theirs adopts the host's value")
+	_expect(held.is_empty(), "clients never receive offline conflict decisions: " + str(held))
+	_expect(cole.scene_node("Other").position == Vector3(100, 0, 0), "the host's conflicting value wins immediately")
+	_expect(host.scene_node("Other").position == Vector3(100, 0, 0), "the proposed conflicting value does not silently replace the host")
+	var host_held: Array = host.sync.held_list()
+	_expect(host_held.size() == 1 and host_held[0].prop == "position", "the host receives the offline scene conflict")
+	if not host_held.is_empty():
+		_expect(host.sync.resolve_held(SCENE, host_held[0].key, true), "the host keeps its own scene value")
 	_expect(cole.sync.held_list().is_empty(), "held list cleared")
 	# A second round, this time keeping ours.
 	cole.session.leave()
@@ -379,11 +375,13 @@ func _scenario_offline_merge() -> void:
 	await _connect(cole)
 	await _settle(300)
 	held = cole.sync.held_list()
-	_expect(held.size() == 1, "second conflict held")
-	if not held.is_empty():
-		cole.sync.resolve_held(SCENE, held[0].key, true)
-	var ok: bool = await _pump(func(): return host.scene_node("Other").position == Vector3(2, 2, 2))
-	_expect(ok, "keep mine pushes the local value to everyone")
+	_expect(held.is_empty(), "a repeated client conflict is also resolved by host authority")
+	host_held = host.sync.held_list()
+	_expect(host_held.size() == 1, "the second conflict is also queued for the host")
+	if not host_held.is_empty():
+		_expect(host.sync.resolve_held(SCENE, host_held[0].key, false), "the host accepts the client's scene proposal")
+	var ok: bool = await _pump(func(): return cole.scene_node("Other").position == Vector3(2, 2, 2))
+	_expect(ok and host.scene_node("Other").position == Vector3(2, 2, 2), "the host-selected client value reaches everybody")
 	# Edits that are identical on both sides are not conflicts.
 	cole.session.leave()
 	await _settle(100)

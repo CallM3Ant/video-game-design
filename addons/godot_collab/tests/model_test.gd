@@ -2,6 +2,7 @@ extends SceneTree
 
 const Wire := preload("res://addons/godot_collab/core/wire.gd")
 const SceneDoc := preload("res://addons/godot_collab/core/scene_doc.gd")
+const Util := preload("res://addons/godot_collab/core/util.gd")
 
 var _failed := 0
 var _checks := 0
@@ -22,6 +23,7 @@ func _run() -> void:
 	_test_wire_primitives()
 	_test_wire_resources()
 	_test_scene_doc()
+	_test_atomic_writes()
 	if _failed > 0:
 		printerr("model tests failed: %d of %d" % [_failed, _checks])
 		quit(1)
@@ -147,3 +149,20 @@ func _test_scene_doc() -> void:
 	var copy := SceneDoc.new("res://copy.tscn")
 	_expect(copy.load_snapshot(snap) and copy.node_count() == doc.node_count(), "snapshot round trip")
 	_expect(snap[0].id == "r" and snap[0].si == 0, "snapshot is parent-first")
+
+
+func _test_atomic_writes() -> void:
+	var root := OS.get_temp_dir().path_join("collab_atomic_%d" % Time.get_ticks_msec())
+	DirAccess.make_dir_recursive_absolute(root)
+	var path := root.path_join("data.txt")
+	_expect(Util.write_text_atomic(path, "first\n") == OK, "atomic writer creates a new file")
+	_expect(Util.write_text_atomic(path, "second\n") == OK, "atomic writer replaces an existing file")
+	_expect(FileAccess.get_file_as_string(path) == "second\n", "replacement keeps the complete new file")
+	_expect(not FileAccess.file_exists(path + ".collabtmp") and not FileAccess.file_exists(path + ".collabrollback"), "atomic writer cleans temporary files")
+	DirAccess.remove_absolute(path)
+	DirAccess.make_dir_recursive_absolute(path)
+	_expect(Util.write_text_atomic(path, "cannot replace directory") != OK, "atomic writer reports an install failure")
+	_expect(DirAccess.dir_exists_absolute(path), "failed install does not remove the original directory")
+	_expect(not FileAccess.file_exists(path + ".collabtmp"), "failed install cleans its temporary file")
+	DirAccess.remove_absolute(path)
+	DirAccess.remove_absolute(root)

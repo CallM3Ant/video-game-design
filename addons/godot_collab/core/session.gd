@@ -19,7 +19,7 @@ signal joined()
 signal link_lost(reason: String)
 signal notice(text: String, severity: int)
 
-const PROTOCOL_VERSION := 5
+const PROTOCOL_VERSION := 6
 const DEFAULT_PORT := 47600
 const HOST_PID := 1
 const COLORS := ["ff6b6b", "4dabf7", "51cf66", "fcc419", "cc5de8", "ff922b", "22b8cf", "f06595"]
@@ -394,7 +394,12 @@ func _host_on_net_message(pid: int, msg: Dictionary) -> void:
 			net.send_to(pid, {"t": "reject", "reason": err})
 			net.close_peer(pid, "rejected")
 			return
-		var uid := String(msg.get("uid", ""))
+		var uid := String(msg.get("uid", "")).strip_edges()
+		if uid.length() < 8 or uid.length() > 64:
+			Log.warn("session", "Rejected peer %d: invalid peer identity" % pid)
+			net.send_to(pid, {"t": "reject", "reason": "Invalid peer identity."})
+			net.close_peer(pid, "rejected")
+			return
 		for other in peers.keys():
 			if other != pid and other != HOST_PID and String(peers[other].get("uid", "")) == uid:
 				Log.info("session", "Peer %d replaces its own stale connection %d" % [pid, other])

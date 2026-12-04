@@ -16,6 +16,9 @@ const OTClient := preload("res://addons/godot_collab/core/ot_client.gd")
 const Diff3 := preload("res://addons/godot_collab/core/diff3.gd")
 
 signal text_applied(path: String)
+signal control_changed(path: String, owner_name: String, can_edit: bool, queue_position: int)
+signal comment_added(path: String, author: String, text: String)
+signal activity(text: String)
 
 const MAX_LIVE_CHARS := 600000
 const DISK_WRITE_DELAY_MS := 800
@@ -27,8 +30,33 @@ const CURSOR_EXPIRE_MS := 5000
 
 class CursorOverlay:
 	extends Control
+	signal comment_remove_requested(comment_id: String)
 	var code: CodeEdit
 	var entries: Array = []
+	var comments: Array = []
+	var comment_offsets: Dictionary = {}
+	var local_pid := 0
+	var dragging_comment := ""
+	var drag_start := Vector2.ZERO
+	var drag_origin := Vector2.ZERO
+	var last_code_scroll_vertical := -1.0
+	var last_code_scroll_horizontal := -1
+	var last_code_size := Vector2(-1, -1)
+
+	func _ready() -> void:
+		set_process(true)
+
+	func _process(_delta: float) -> void:
+		if not is_instance_valid(code):
+			return
+		var scroll_vertical := float(code.scroll_vertical)
+		var scroll_horizontal := int(code.scroll_horizontal)
+		if scroll_vertical == last_code_scroll_vertical and scroll_horizontal == last_code_scroll_horizontal and code.size == last_code_size:
+			return
+		last_code_scroll_vertical = scroll_vertical
+		last_code_scroll_horizontal = scroll_horizontal
+		last_code_size = code.size
+		queue_redraw()
 
 	func _draw() -> void:
 		if not is_instance_valid(code):
@@ -76,6 +104,130 @@ class CursorOverlay:
 				label_pos.y = caret.y + height
 			draw_rect(Rect2(label_pos, Vector2(label_width, 18)), color)
 			draw_string(font, label_pos + Vector2(6, 13), label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color.WHITE)
+		var comment_boxes := _layout_comment_boxes()
+		for comment in comments:
+			var box: Rect2 = comment_boxes.get(String(comment.get("id", "")), Rect2())
+			if box.size == Vector2.ZERO:
+				continue
+			draw_rect(box, Color(0.04, 0.05, 0.07, 0.94))
+			draw_rect(box, Color.html(String(comment.get("color", "66ccff"))), false, 2.0)
+			var author := String(comment.get("name", "Teammate"))
+			var preview := String(comment.get("text", "")).replace("\n", " ")
+			if preview.length() > 80:
+				preview = preview.substr(0, 77) + "..."
+			draw_string(font, box.position + Vector2(7, 15), "%s: %s" % [author, preview], HORIZONTAL_ALIGNMENT_LEFT, box.size.x - 14.0, font_size, Color.WHITE)
+
+	func _comment_box(comment: Dictionary) -> Rect2:
+		if not is_instance_valid(code):
+			return Rect2()
+		return _layout_comment_boxes().get(String(comment.get("id", "")), Rect2())
+
+	func _comment_box_size(comment: Dictionary) -> Vector2:
+		var font := get_theme_default_font()
+		var font_size := get_theme_default_font_size()
+		var author := String(comment.get("name", "Teammate"))
+		var preview := String(comment.get("text", "")).replace("\n", " ")
+		if preview.length() > 80:
+			preview = preview.substr(0, 77) + "..."
+		var text := "%s: %s" % [author, preview]
+		var width := clampf(font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x + 14.0, 80.0, 420.0)
+		return Vector2(width, 22)
+
+	func _layout_comment_boxes() -> Dictionary:
+		var ordered := comments.duplicate()
+		ordered.sort_custom(_comment_precedes)
+		var next_lane_by_line := {}
+		var boxes := {}
+		for comment in ordered:
+			if not _comment_anchor_visible(comment):
+				continue
+			var line := int(comment.get("line", 0))
+			var lane := maxi(
+				int(next_lane_by_line.get(line, 0)),
+				int(next_lane_by_line.get(line - 1, 0))
+			)
+			next_lane_by_line[line] = lane + 1
+			var cid := String(comment.get("id", ""))
+			var offset: Vector2 = comment_offsets.get(cid, Vector2(0, lane * 26))
+			boxes[cid] = Rect2(_comment_origin(comment) + offset, _comment_box_size(comment))
+		return boxes
+
+	func _comment_precedes(a: Dictionary, b: Dictionary) -> bool:
+		var line_a := int(a.get("line", 0))
+		var line_b := int(b.get("line", 0))
+		if line_a != line_b:
+			return line_a < line_b
+		var stamp_a := int(a.get("stamp", 0))
+		var stamp_b := int(b.get("stamp", 0))
+		if stamp_a != stamp_b:
+			return stamp_a < stamp_b
+		return String(a.get("id", "")) < String(b.get("id", ""))
+
+	func _comment_origin(comment: Dictionary) -> Vector2:
+		if not is_instance_valid(code):
+			return Vector2(-1, -1)
+		var line := clampi(int(comment.get("line", 0)), 0, code.get_line_count() - 1)
+		var column := clampi(int(comment.get("column", 0)), 0, code.get_line(line).length())
+		var anchor_rect := code.get_rect_at_line_column(line, column)
+		var origin := Vector2(anchor_rect.position) + Vector2(8, -22)
+		if origin.y < 0:
+			origin.y = anchor_rect.position.y + anchor_rect.size.y + 2
+		return origin
+
+	func _comment_anchor_visible(comment: Dictionary) -> bool:
+		if not is_instance_valid(code):
+			return false
+		var line := clampi(int(comment.get("line", 0)), 0, code.get_line_count() - 1)
+		var column := clampi(int(comment.get("column", 0)), 0, code.get_line(line).length())
+		var anchor := code.get_rect_at_line_column(line, column)
+		return (
+			anchor.size.y > 0
+			and anchor.position.x >= 0
+			and anchor.position.x < code.size.x
+			and anchor.position.y >= 0
+			and anchor.position.y < code.size.y
+		)
+
+	func _comment_at(position: Vector2) -> Dictionary:
+		var boxes := _layout_comment_boxes()
+		for i in range(comments.size() - 1, -1, -1):
+			var comment: Dictionary = comments[i]
+			var box: Rect2 = boxes.get(String(comment.get("id", "")), Rect2())
+			if box.has_point(position):
+				return comment
+		return {}
+
+	func _gui_input(event: InputEvent) -> void:
+		if event is InputEventMouseButton:
+			var button := event as InputEventMouseButton
+			if button.button_index == MOUSE_BUTTON_RIGHT and button.pressed:
+				var comment := _comment_at(button.position)
+				if not comment.is_empty() and int(comment.get("pid", 0)) == local_pid:
+					comment_remove_requested.emit(String(comment.get("id", "")))
+					accept_event()
+				return
+			if button.button_index == MOUSE_BUTTON_LEFT:
+				if button.pressed:
+					var comment := _comment_at(button.position)
+					if not comment.is_empty():
+						dragging_comment = String(comment.get("id", ""))
+						drag_start = button.position
+						drag_origin = _comment_box(comment).position - _comment_origin(comment)
+						accept_event()
+				elif not dragging_comment.is_empty():
+					dragging_comment = ""
+					accept_event()
+		elif event is InputEventMouseMotion and not dragging_comment.is_empty():
+			var motion := event as InputEventMouseMotion
+			for comment in comments:
+				if String(comment.get("id", "")) == dragging_comment:
+					var box := _comment_box(comment)
+					var origin := _comment_origin(comment)
+					var moved_position := origin + drag_origin + motion.position - drag_start
+					comment_offsets[dragging_comment] = moved_position - origin
+					queue_redraw()
+					break
+			accept_event()
 
 
 class STracker:
@@ -93,6 +245,11 @@ class STracker:
 	var user_input_pending := false
 	var user_input_ms := 0
 	var user_edit_since_sync := false
+	var can_edit := true
+	var owner_pid := 0
+	var owner_uid := ""
+	var owner_name := ""
+	var control_requested := false
 	var suppress_local_changes := false
 	var pending_send_causes := PackedStringArray()
 	var opened_ms := 0
@@ -108,6 +265,7 @@ var _disk_writes: Dictionary = {}
 var _ops_sent := 0
 var _ops_received := 0
 var _remote_cursors: Dictionary = {} # path -> peer id -> cursor data
+var _script_comments: Dictionary = {} # path -> comment id -> comment data
 var _active_cursor_path := ""
 var _last_cursor_sent := 0
 var _last_cursor_payload := ""
@@ -169,7 +327,9 @@ func session_started() -> void:
 
 func session_lost() -> void:
 	for path in trackers:
-		trackers[path].ready = false
+		var tr: STracker = trackers[path]
+		tr.ready = false
+		_set_edit_access(tr, false)
 	if not trackers.is_empty():
 		Log.info("text", "Link lost: %d open script(s) keep working locally and will be merged on reconnect" % trackers.size())
 
@@ -188,6 +348,50 @@ func reset_session_trackers() -> void:
 		var tr: STracker = trackers[path]
 		if not tr.external:
 			_drop(String(path), false)
+
+
+func request_control(path: String) -> bool:
+	var tr: STracker = trackers.get(path)
+	if tr == null or not _online():
+		return false
+	tr.control_requested = true
+	var sent: bool = session.send({"t": "tx_claim", "path": path})
+	if not sent:
+		tr.control_requested = false
+	return sent
+
+
+func release_control(path: String) -> bool:
+	var tr: STracker = trackers.get(path)
+	if tr == null or not tr.can_edit or not _online():
+		return false
+	tr.control_requested = false
+	var sent: bool = session.send({"t": "tx_release", "path": path})
+	if sent:
+		activity.emit("Control release requested for %s" % path.get_file())
+		Log.info("text", "%s: release requested after save" % path)
+	return sent
+
+
+func add_comment(path: String, text: String) -> bool:
+	var tr: STracker = trackers.get(path)
+	var cleaned := text.strip_edges().left(480)
+	if tr == null or not is_instance_valid(tr.code) or cleaned.is_empty() or not _online():
+		return false
+	var cid := Util.random_hex(6)
+	var sent: bool = session.send({
+		"t": "tx_comment", "path": path, "id": cid, "text": cleaned,
+		"line": tr.code.get_caret_line(), "column": tr.code.get_caret_column(),
+	})
+	if sent:
+		activity.emit("Comment sent on %s" % path.get_file())
+	return sent
+
+
+func _set_edit_access(tr: STracker, can_edit: bool) -> void:
+	tr.can_edit = can_edit
+	if is_instance_valid(tr.code):
+		tr.code.editable = can_edit
 
 
 func _send_open(tr: STracker, reason: String = "open") -> void:
@@ -318,9 +522,11 @@ func _start(path: String, code: CodeEdit, external: bool) -> void:
 		code.gui_input.connect(tr.cb_gui_input)
 	tr.overlay = CursorOverlay.new()
 	tr.overlay.code = code
-	tr.overlay.mouse_filter = Control.MOUSE_FILTER_IGNORE
+	tr.overlay.local_pid = int(session.my_pid)
+	tr.overlay.mouse_filter = Control.MOUSE_FILTER_PASS
 	tr.overlay.focus_mode = Control.FOCUS_NONE
 	tr.overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
+	tr.overlay.comment_remove_requested.connect(_on_overlay_remove_comment.bind(path))
 	code.add_child(tr.overlay)
 	trackers[path] = tr
 	Log.info("text", "Live editing %s" % path)
@@ -352,6 +558,7 @@ func _drop(path: String, notify: bool) -> void:
 	if _active_cursor_path == path:
 		_active_cursor_path = ""
 	_remote_cursors.erase(path)
+	_script_comments.erase(path)
 	if notify and _online():
 		var sent: bool = session.send({"t": "tx_close", "path": path})
 		print("[Collab TX][scripts] tx_close path=%s accepted=%s" % [path, str(sent)])
@@ -371,7 +578,11 @@ func _on_text_changed(tr: STracker) -> void:
 
 
 func _on_gui_input(event: InputEvent, tr: STracker) -> void:
-	if event is InputEventKey and (event as InputEventKey).pressed:
+	if event is InputEventKey and (event as InputEventKey).pressed and not (event as InputEventKey).echo:
+		var key := event as InputEventKey
+		if key.keycode == KEY_S and (key.ctrl_pressed or key.meta_pressed) and tr.can_edit:
+			release_control(tr.path)
+			return
 		tr.user_input_pending = true
 		tr.user_input_ms = Util.now_ms()
 
@@ -382,7 +593,7 @@ func _flush_pending_local(_tr: STracker) -> void:
 
 ## Turns whatever changed in the editor since we last looked into an operation.
 func _flush_local(tr: STracker) -> void:
-	if not tr.ready or not is_instance_valid(tr.code):
+	if not tr.ready or not is_instance_valid(tr.code) or not tr.can_edit:
 		return
 	var v := tr.code.get_version()
 	if tr.user_input_pending:
@@ -405,6 +616,7 @@ func _flush_local(tr: STracker) -> void:
 		return
 	var cursor := _lc_to_offset(now_text, tr.code.get_caret_line(), tr.code.get_caret_column())
 	var op: RefCounted = OT.diff(tr.known, now_text, cursor)
+	_transform_comment_anchors(tr.path, tr.known, op)
 	tr.known = now_text
 	_queue_local_op(tr, op, "keyboard-edit" if tr.user_edit_since_sync else "editor-buffer-change")
 	tr.user_edit_since_sync = false
@@ -424,7 +636,9 @@ func _queue_local_op(tr: STracker, op: RefCounted, source: String) -> void:
 		tr.client.cid,
 		_op_shape(op.to_array()),
 	])
-	tr.client.apply_client(op)
+	if not tr.client.apply_client(op):
+		Log.error("text", "%s: pending edits could not be composed; requesting a full resync" % tr.path)
+		_resync(tr, "pending operations did not compose")
 
 
 func _op_shape(encoded: Variant) -> String:
@@ -497,6 +711,12 @@ func on_message(m: Dictionary) -> void:
 	match message_type:
 		"tx_state":
 			_on_state(tr, m)
+		"tx_control":
+			_on_control(tr, m)
+		"tx_comment":
+			_on_comment(m)
+		"tx_comment_remove":
+			_on_comment_removed(m)
 		"tx_op":
 			if not tr.ready:
 				return
@@ -517,11 +737,14 @@ func on_message(m: Dictionary) -> void:
 func _resync(tr: STracker, why: String) -> void:
 	Log.warn("text", "%s: re-syncing the whole file (%s)" % [tr.path, why])
 	tr.client.reset(0, "")
+	tr.pending_send_causes.clear()
 	tr.synced_once = false if why == "epoch" else tr.synced_once
 	_send_open(tr, "resync:" + why)
 
 
 func _on_state(tr: STracker, m: Dictionary) -> void:
+	_on_control(tr, m)
+	_set_comments(tr.path, m.get("comments", []))
 	# Resume: the host replays what we missed while the link was down.
 	var since: Variant = m.get("since")
 	var epoch := String(m.get("epoch", ""))
@@ -533,11 +756,15 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 		_catch_up_local(tr)
 		var me := String(session.my_uid)
 		for h in since:
+			if not h is Array or h.size() < 4:
+				_resync(tr, "malformed resume history")
+				return
 			var own: bool = h.size() >= 4 and String(h[1]) == me and String(h[3]) == tr.client.cid
 			if own and tr.client.is_own(me, me, tr.client.cid, int(h[2])):
 				tr.client.server_ack()
 			else:
-				var lop: RefCounted = tr.client.apply_server(OT.from_array(h[0]))
+				var incoming: RefCounted = OT.from_array(h[0])
+				var lop: RefCounted = tr.client.apply_server(incoming) if incoming != null else null
 				if lop == null:
 					_resync(tr, "replay did not line up")
 					return
@@ -573,6 +800,18 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 		str(tr.user_edit_since_sync),
 		str(m.get("missing", false)),
 	])
+	if not tr.can_edit:
+		if local != doc_text and local != disk_text:
+			var saved := Util.backup_text(rel, local)
+			Log.warn("text", "%s: read-only local changes were kept in %s" % [tr.path, saved.get_file() if not saved.is_empty() else "the session backup"])
+		print("[Collab RX][scripts] state-decision path=%s decision=host-readonly owner=%s" % [tr.path, tr.owner_name])
+		tr.known = doc_text
+		_set_text_keep_view(tr, doc_text)
+		tr.synced_once = true
+		tr.user_edit_since_sync = false
+		tr.seen_version = tr.code.get_version() if is_instance_valid(tr.code) else -1
+		text_applied.emit(tr.path)
+		return
 	if local == doc_text:
 		print("[Collab RX][scripts] state-decision path=%s decision=already-equal" % tr.path)
 		tr.known = doc_text
@@ -627,6 +866,13 @@ func _on_state(tr: STracker, m: Dictionary) -> void:
 ## While reconnecting with a resume: whatever was typed meanwhile becomes one outstanding edit.
 func _catch_up_local(tr: STracker) -> void:
 	var now_text := Util.norm_text(tr.code.text)
+	if not tr.can_edit:
+		if now_text != tr.known:
+			Util.backup_text(Util.res_to_rel(tr.path), now_text)
+			_set_text_keep_view(tr, tr.known)
+		tr.user_edit_since_sync = false
+		tr.seen_version = -1
+		return
 	if now_text != tr.known:
 		if _is_stale_saved_snapshot(tr, now_text, tr.known):
 			print("[Collab RX][scripts] blocked stale disk reload during resume path=%s chars=%d live_chars=%d" % [
@@ -635,6 +881,7 @@ func _catch_up_local(tr: STracker) -> void:
 			_set_text_keep_view(tr, tr.known)
 		else:
 			var op: RefCounted = OT.diff(tr.known, now_text)
+			_transform_comment_anchors(tr.path, tr.known, op)
 			tr.known = now_text
 			_queue_local_op(tr, op, "resume-local-diff")
 			tr.user_edit_since_sync = false
@@ -647,7 +894,9 @@ func _catch_up_local(tr: STracker) -> void:
 func _share(tr: STracker, doc_text: String, local: String, reason: String) -> void:
 	tr.known = local
 	if local != doc_text:
-		_queue_local_op(tr, OT.diff(doc_text, local), reason)
+		var op: RefCounted = OT.diff(doc_text, local)
+		_transform_comment_anchors(tr.path, doc_text, op)
+		_queue_local_op(tr, op, reason)
 	tr.user_edit_since_sync = false
 
 
@@ -673,6 +922,7 @@ func _apply_to_editor(tr: STracker, op: RefCounted) -> void:
 	if new_text == null:
 		_resync(tr, "operation did not fit the text")
 		return
+	_transform_comment_anchors(tr.path, old, op)
 	print("[Collab RX][scripts] apply path=%s before_chars=%d after_chars=%d op={%s}" % [
 		tr.path, old.length(), String(new_text).length(), _op_shape(op.to_array()),
 	])
@@ -823,6 +1073,13 @@ func _update_cursor_overlay(path: String) -> void:
 		return
 	var peers: Dictionary = _remote_cursors.get(path, {})
 	tr.overlay.entries = peers.values()
+	tr.overlay.comments = _script_comments.get(path, {}).values()
+	var active_comments := {}
+	for comment in tr.overlay.comments:
+		active_comments[String(comment.get("id", ""))] = true
+	for cid in tr.overlay.comment_offsets.keys():
+		if not active_comments.has(cid):
+			tr.overlay.comment_offsets.erase(cid)
 	tr.overlay.queue_redraw()
 
 
@@ -859,6 +1116,92 @@ func _on_remote_cursor(m: Dictionary) -> void:
 	_update_cursor_overlay(path)
 
 
+func _on_control(tr: STracker, m: Dictionary) -> void:
+	tr.owner_pid = int(m.get("owner_pid", 0))
+	tr.owner_uid = String(m.get("owner_uid", ""))
+	tr.owner_name = String(m.get("owner_name", ""))
+	tr.control_requested = tr.control_requested and tr.owner_uid != session.my_uid
+	var can_edit := bool(m.get("can_edit", tr.owner_uid == session.my_uid))
+	_set_edit_access(tr, can_edit)
+	var queue: Variant = m.get("queue", [])
+	var queue_position := 0
+	if queue is Array:
+		var index := Array(queue).find(int(session.my_pid))
+		queue_position = index + 1 if index >= 0 else 0
+	control_changed.emit(tr.path, tr.owner_name, can_edit, queue_position)
+	activity.emit(
+		"%s: %s" % [
+			tr.path.get_file(),
+			"you now have edit control" if can_edit else (
+				"%s has edit control" % tr.owner_name if not tr.owner_name.is_empty() else "waiting for a writer"
+			),
+		]
+	)
+
+
+func _set_comments(path: String, raw: Variant) -> void:
+	if not raw is Array:
+		return
+	var comments := {}
+	for entry in raw:
+		if entry is Dictionary and not String(entry.get("id", "")).is_empty():
+			comments[String(entry.id)] = entry
+	_script_comments[path] = comments
+	_update_cursor_overlay(path)
+
+
+func _transform_comment_anchors(path: String, old_text: String, op: RefCounted) -> void:
+	var comments: Dictionary = _script_comments.get(path, {})
+	if comments.is_empty():
+		return
+	var new_text: Variant = op.apply(old_text)
+	if new_text == null:
+		return
+	for cid in comments:
+		var comment: Dictionary = comments[cid]
+		var offset := _lc_to_offset(
+			old_text,
+			int(comment.get("line", 0)),
+			int(comment.get("column", 0))
+		)
+		var transformed: int = op.transform_index(offset, true)
+		var position: Vector2i = _offset_to_lc(String(new_text), transformed)
+		comment["line"] = position.x
+		comment["column"] = position.y
+	_update_cursor_overlay(path)
+
+
+func _on_comment(m: Dictionary) -> void:
+	var path := String(m.get("path", ""))
+	var cid := String(m.get("id", ""))
+	if path.is_empty() or cid.is_empty():
+		return
+	var comments: Dictionary = _script_comments.get(path, {})
+	comments[cid] = m.duplicate()
+	_script_comments[path] = comments
+	_update_cursor_overlay(path)
+	comment_added.emit(path, String(m.get("name", "Teammate")), String(m.get("text", "")))
+
+
+func _on_comment_removed(m: Dictionary) -> void:
+	var path := String(m.get("path", ""))
+	var comments: Dictionary = _script_comments.get(path, {})
+	comments.erase(String(m.get("id", "")))
+	if comments.is_empty():
+		_script_comments.erase(path)
+	else:
+		_script_comments[path] = comments
+	_update_cursor_overlay(path)
+
+
+func remove_my_comment(path: String, cid: String) -> bool:
+	return _online() and session.send({"t": "tx_comment_remove", "path": path, "id": cid})
+
+
+func _on_overlay_remove_comment(cid: String, path: String) -> void:
+	remove_my_comment(path, cid)
+
+
 # --- host: keep files on disk in step with documents nobody has open here ---------------------------------------------------
 
 func _on_host_doc_changed(path: String) -> void:
@@ -879,6 +1222,9 @@ func _flush_disk_writes(now: int) -> void:
 			continue
 		var abs_path := ProjectSettings.globalize_path(path)
 		if FileAccess.file_exists(abs_path) and Util.norm_text(Util.read_text(abs_path)) == doc.text:
+			continue
+		if FileAccess.file_exists(abs_path) and Util.backup_project_file(Util.res_to_rel(path), "live text write").is_empty():
+			Log.error("text", "Could not back up %s before the live document write; the disk file was kept" % path)
 			continue
 		var err := Util.write_text_atomic(abs_path, doc.text)
 		if err == OK:

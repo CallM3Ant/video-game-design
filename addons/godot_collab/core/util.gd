@@ -129,6 +129,7 @@ static func read_bytes(abs_path: String) -> PackedByteArray:
 static func write_bytes_atomic(abs_path: String, bytes: PackedByteArray) -> Error:
 	ensure_dir(abs_path.get_base_dir())
 	var tmp := abs_path + ".collabtmp"
+	DirAccess.remove_absolute(tmp)
 	var f := FileAccess.open(tmp, FileAccess.WRITE)
 	if f == null:
 		return FileAccess.get_open_error()
@@ -139,12 +140,25 @@ static func write_bytes_atomic(abs_path: String, bytes: PackedByteArray) -> Erro
 	if err != OK:
 		DirAccess.remove_absolute(tmp)
 		return err
-	if FileAccess.file_exists(abs_path):
-		var rm := DirAccess.remove_absolute(abs_path)
-		if rm != OK:
+	if not FileAccess.file_exists(abs_path):
+		var install_new := DirAccess.rename_absolute(tmp, abs_path)
+		if install_new != OK:
 			DirAccess.remove_absolute(tmp)
-			return rm
-	return DirAccess.rename_absolute(tmp, abs_path)
+		return install_new
+	var rollback := abs_path + ".collabrollback"
+	if FileAccess.file_exists(rollback):
+		DirAccess.remove_absolute(rollback)
+	var move_old := DirAccess.rename_absolute(abs_path, rollback)
+	if move_old != OK:
+		DirAccess.remove_absolute(tmp)
+		return move_old
+	var install := DirAccess.rename_absolute(tmp, abs_path)
+	if install == OK:
+		DirAccess.remove_absolute(rollback)
+		return OK
+	var restore := DirAccess.rename_absolute(rollback, abs_path)
+	DirAccess.remove_absolute(tmp)
+	return install if restore == OK else restore
 
 
 static func write_text_atomic(abs_path: String, text: String) -> Error:

@@ -27,6 +27,7 @@ var _presence_at := 0
 var _info_at := 0
 var _overlay_at := 0
 var _dock_peers_at := 0
+var _known_peer_ids := {}
 var _rescan_due_at := 0
 var _test_script: Object = null
 
@@ -74,6 +75,11 @@ func _enter_tree() -> void:
 	dock.scene_conflict_chosen.connect(func(scene: String, key: String, mine: bool): scene_sync.resolve_held(scene, key, mine))
 	dock.file_conflict_chosen.connect(func(rel: String, choice: String): file_sync.resolve(rel, choice))
 	dock.settings_changed.connect(_on_settings_changed)
+	dock.reconnect_requested.connect(_on_reconnect_requested)
+	dock.script_control_requested.connect(_on_script_control_requested)
+	dock.script_comment_requested.connect(_on_script_comment_requested)
+	dock.follow_peer_requested.connect(_on_follow_peer_requested)
+	dock.ping_peer_requested.connect(_on_ping_peer_requested)
 	add_control_to_dock(DOCK_SLOT_RIGHT_UL, dock)
 	Log.add_listener(dock.append_log)
 
@@ -83,6 +89,9 @@ func _enter_tree() -> void:
 
 	_on_state_changed(session.state)
 	_refresh_conflicts()
+	script_sync.control_changed.connect(_on_script_control_changed)
+	script_sync.comment_added.connect(_on_script_comment_added)
+	script_sync.activity.connect(dock.append_activity)
 	set_process(true)
 	call_deferred("_startup")
 
@@ -232,9 +241,49 @@ func _on_leave_requested() -> void:
 		_on_link_lost("you disconnected")
 
 
+func _on_reconnect_requested() -> void:
+	if session.is_host:
+		return
+	_on_join_requested(
+		String(settings.get("address", "")), int(settings.get("port", 47600)),
+		String(settings.get("key", "")), String(settings.get("name", "Player"))
+	)
+
+
+func _on_script_control_requested() -> void:
+	var path: String = script_sync._active_script_path()
+	if path.is_empty() or not script_sync.request_control(path):
+		env.toast("Open a live script and join the session first.", 1)
+
+
+func _on_script_comment_requested(text: String) -> void:
+	var path: String = script_sync._active_script_path()
+	if path.is_empty() or not script_sync.add_comment(path, text):
+		env.toast("Open a live script before posting a comment.", 1)
+
+
+func _on_script_control_changed(_path: String, owner_name: String, can_edit: bool, queue_position: int) -> void:
+	dock.set_script_control(owner_name, can_edit, queue_position)
+
+
+func _on_script_comment_added(path: String, author: String, text: String) -> void:
+	dock.append_activity("%s commented on %s: %s" % [author, path.get_file(), text])
+
+
+func _on_follow_peer_requested(pid: int) -> void:
+	var following: bool = scene_sync.toggle_follow(pid)
+	dock.set_following(pid if following else 0)
+	dock.append_activity("%s %s" % ["Following" if following else "Stopped following", session.peer_name(pid)])
+
+
+func _on_ping_peer_requested(pid: int) -> void:
+	if scene_sync.ping_camera(pid):
+		dock.append_activity("Pinged %s's camera position" % session.peer_name(pid))
+
+
 func _reset_for_new_session() -> void:
 	_joined_before = false
-	scene_sync.trackers.clear()
+	scene_sync.reset_session_trackers()
 	script_sync.reset_session_trackers()
 
 
@@ -269,6 +318,16 @@ func _on_state_changed(state: String) -> void:
 
 
 func _on_peers_changed() -> void:
+	var current := {}
+	for pid in session.peers:
+		current[int(pid)] = String(session.peers[pid].get("name", "peer"))
+	for pid in current:
+		if not _known_peer_ids.has(pid):
+			dock.append_activity("%s joined the session%s" % [current[pid], " (host)" if pid == Session.HOST_PID else ""])
+	for pid in _known_peer_ids:
+		if not current.has(pid):
+			dock.append_activity("%s left the session" % _known_peer_ids[pid])
+	_known_peer_ids = current
 	var now := Util.now_ms()
 	if _dock_peers_at == 0 or now - _dock_peers_at > 500:
 		_dock_peers_at = now
@@ -307,6 +366,7 @@ func _jump_to_peer_scene(pid: int, scene_path: String) -> void:
 
 
 func _on_notice(text: String, severity: int) -> void:
+	dock.append_activity(text)
 	if severity >= 1:
 		env.toast(text, severity)
 
