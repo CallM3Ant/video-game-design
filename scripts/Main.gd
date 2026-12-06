@@ -11,8 +11,7 @@ func _ready() -> void:
 	print("Selected workers: ", workers)
 
 	print("Loading terrain scene!")
-
-	await get_tree().process_frame
+	await get_tree().process_frames
 
 	var error := get_tree().change_scene_to_packed(world_scene)
 	if error != OK:

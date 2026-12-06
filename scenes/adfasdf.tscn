@@ -1,11 +1,22 @@
 [gd_scene format=3 uid="uid://db87pl4fn7c5e"]
 
+[ext_resource type="Script" uid="uid://c4dppeaemtmlk" path="res://scripts/player.gd" id="1_egd12"]
+
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_3fx78"]
 
 [sub_resource type="CapsuleMesh" id="CapsuleMesh_egd12"]
 
 [sub_resource type="BoxMesh" id="BoxMesh_fh8e0"]
 size = Vector3(0.72436523, 0.29492188, 0.8347168)
+
+[sub_resource type="ProceduralSkyMaterial" id="ProceduralSkyMaterial_80iay"]
+
+[sub_resource type="Sky" id="Sky_egd12"]
+sky_material = SubResource("ProceduralSkyMaterial_80iay")
+
+[sub_resource type="Environment" id="Environment_h45xw"]
+background_mode = 2
+sky = SubResource("Sky_egd12")
 
 [node name="Adfasdf" type="Node3D" unique_id=374109209]
 
@@ -109,6 +120,9 @@ slide_on_ceiling = false
 wall_min_slide_angle = 0.061086524
 floor_stop_on_slope = false
 floor_block_on_wall = false
+script = ExtResource("1_egd12")
+JUMP_VELOCITY = 10.0
+camera_height = 2.0
 
 [node name="CollisionShape3D" type="CollisionShape3D" parent="Player" unique_id=930838463]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
@@ -118,7 +132,7 @@ shape = SubResource("CapsuleShape3D_3fx78")
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, -0.08416641, 1, 0)
 mesh = SubResource("CapsuleMesh_egd12")
 
-[node name="Visual" type="MeshInstance3D" parent="Player/Visual" unique_id=1883096254]
+[node name="VisualgEyes" type="MeshInstance3D" parent="Player/Visual" unique_id=1883096254]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0.0052045584, 0.4677477, -0.30616057)
 mesh = SubResource("BoxMesh_fh8e0")
 
@@ -133,3 +147,9 @@ margin = 0.5
 
 [node name="ThirdPersonCamera" type="Camera3D" parent="Player/CameraPivot/ThirdPersonArm" unique_id=1310232354]
 transform = Transform3D(1, 0, 0, 0, 1, 0, 0, 0, 1, 0, 0, 4)
+
+[node name="DirectionalLight3D" type="DirectionalLight3D" parent="." unique_id=1203716838]
+transform = Transform3D(0.07018492, 0.16682202, -0.9834859, -0.92174584, 0.38779452, 0, 0.38139045, 0.906524, 0.18098482, 0, 3.4572024, 0)
+
+[node name="WorldEnvironment" type="WorldEnvironment" parent="DirectionalLight3D" unique_id=1490450498]
+environment = SubResource("Environment_h45xw")

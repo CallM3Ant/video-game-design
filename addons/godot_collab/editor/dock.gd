@@ -59,7 +59,7 @@ var _following_pid := 0
 
 func _init() -> void:
 	name = "Collab"
-	custom_minimum_size = Vector2(300, 360)
+	custom_minimum_size = Vector2(220, 180)
 	size_flags_vertical = Control.SIZE_EXPAND_FILL
 	_build()
 
@@ -96,7 +96,9 @@ func _row(label_text: String, control: Control) -> HBoxContainer:
 	var r := HBoxContainer.new()
 	var l := Label.new()
 	l.text = label_text
-	l.custom_minimum_size = Vector2(70, 0)
+	l.custom_minimum_size = Vector2(46, 0)
+	l.clip_text = true
+	l.tooltip_text = label_text
 	r.add_child(l)
 	control.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	r.add_child(control)
@@ -174,6 +176,7 @@ func _build_session_tab() -> Control:
 	var comment_row := HBoxContainer.new()
 	_comment_edit = LineEdit.new()
 	_comment_edit.placeholder_text = "Comment on this line..."
+	_comment_edit.max_length = 2000
 	_comment_edit.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	_comment_edit.text_submitted.connect(func(text): _emit_comment(text))
 	_comment_btn = Button.new()
@@ -191,7 +194,7 @@ func _build_session_tab() -> Control:
 	_peer_search.text_changed.connect(func(_text): set_peers(_last_peers, _last_my_pid))
 	box.add_child(_peer_search)
 	_peers = VBoxContainer.new()
-	_peers.custom_minimum_size = Vector2(0, 50)
+	_peers.size_flags_horizontal = Control.SIZE_EXPAND_FILL
 	box.add_child(_peers)
 	box.add_child(HSeparator.new())
 	_info = Label.new()
@@ -273,7 +276,6 @@ func _build_log_tab() -> Control:
 	_log_view.selection_enabled = true
 	_log_view.context_menu_enabled = true
 	_log_view.size_flags_vertical = Control.SIZE_EXPAND_FILL
-	_log_view.custom_minimum_size = Vector2(0, 180)
 	box.add_child(_log_view)
 	for line in Log.lines.slice(maxi(0, Log.lines.size() - 200)):
 		_append_line(line, 1)
@@ -399,17 +401,19 @@ func set_peers(peers: Dictionary, my_pid: int) -> void:
 		row.add_child(label)
 		if pid != my_pid and (bool(p.get("view_3d", false)) or not String(p.get("script", "")).is_empty() or not String(p.get("scene", "")).is_empty()):
 			var jump := Button.new()
-			jump.text = "Join"
+			jump.text = "View"
 			jump.tooltip_text = "Open what this teammate is working on and jump to their cursor or camera."
 			jump.pressed.connect(func(): join_peer_requested.emit(int(pid)))
 			row.add_child(jump)
 		if pid != my_pid and bool(p.get("view_3d", false)):
 			var follow := Button.new()
-			follow.text = "Unfollow" if _following_pid == int(pid) else "Follow"
+			follow.text = "Stop" if _following_pid == int(pid) else "Follow"
+			follow.tooltip_text = "Follow this teammate's 3D editor camera."
 			follow.pressed.connect(func(): follow_peer_requested.emit(int(pid)))
 			row.add_child(follow)
 			var ping := Button.new()
-			ping.text = "Ping camera"
+			ping.text = "Ping"
+			ping.tooltip_text = "Show this teammate's current camera position in the scene."
 			ping.pressed.connect(func(): ping_peer_requested.emit(int(pid)))
 			row.add_child(ping)
 		_peers.add_child(row)

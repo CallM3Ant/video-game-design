@@ -215,6 +215,14 @@ func _tree_text(p: Peer) -> String:
 
 func _scenario_live_edits() -> void:
 	var host := _make_peer("Hana", true)
+	var camera_corners: Array[Vector3] = host.sync._camera_frustum_corners(Transform3D(Basis.IDENTITY, Vector3(2, 3, 4)))
+	_expect(camera_corners.size() == 4 and camera_corners[0].z < 4.0 and camera_corners[2].x > camera_corners[0].x, "remote camera marker exposes a visible oriented frustum")
+	var selection_parent := Node3D.new()
+	var child_mesh := MeshInstance3D.new()
+	child_mesh.mesh = BoxMesh.new()
+	selection_parent.add_child(child_mesh)
+	_expect(host.sync._selection_geometry_nodes(selection_parent).has(child_mesh), "selecting a parent node includes its descendant mesh in the 3D highlight bounds")
+	selection_parent.free()
 	host.session.start_host(PORT, "k", "Hana")
 	host.sync.session_started()
 	host.joined_before = true

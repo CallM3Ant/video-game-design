@@ -79,6 +79,8 @@ func handle(pid: int, uid: String, msg: Dictionary) -> void:
 			_tx_release(pid, path)
 		"tx_comment":
 			_tx_comment(pid, uid, msg, path)
+		"tx_comment_move":
+			_tx_comment_move(pid, msg, path)
 		"tx_comment_remove":
 			_tx_comment_remove(pid, msg, path)
 		"tx_close":
@@ -350,7 +352,7 @@ func _tx_comment(pid: int, uid: String, m: Dictionary, path: String) -> void:
 	var doc: TextDoc = texts.get(path)
 	if doc == null or not doc.watchers.has(pid):
 		return
-	var text := String(m.get("text", "")).strip_edges().left(480)
+	var text := String(m.get("text", "")).strip_edges().left(2000)
 	if text.is_empty():
 		return
 	var cid := String(m.get("id", ""))
@@ -367,6 +369,25 @@ func _tx_comment(pid: int, uid: String, m: Dictionary, path: String) -> void:
 	out["t"] = "tx_comment"
 	for watcher in doc.watchers:
 		session.deliver(watcher, out.duplicate())
+
+
+func _tx_comment_move(pid: int, m: Dictionary, path: String) -> void:
+	var doc: TextDoc = texts.get(path)
+	if doc == null or not doc.watchers.has(pid):
+		return
+	var cid := String(m.get("id", ""))
+	var comment: Dictionary = doc.comments.get(cid, {})
+	var raw_offset: Variant = m.get("offset")
+	if comment.is_empty() or not raw_offset is Vector2:
+		return
+	var offset: Vector2 = raw_offset
+	offset.x = clampf(offset.x, -10000.0, 10000.0)
+	offset.y = clampf(offset.y, -10000.0, 10000.0)
+	comment["offset"] = offset
+	for watcher in doc.watchers:
+		session.deliver(watcher, {
+			"t": "tx_comment_move", "path": path, "id": cid, "offset": offset,
+		})
 
 
 func _tx_comment_remove(pid: int, m: Dictionary, path: String) -> void:

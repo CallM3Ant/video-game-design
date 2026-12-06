@@ -19,7 +19,7 @@ signal joined()
 signal link_lost(reason: String)
 signal notice(text: String, severity: int)
 
-const PROTOCOL_VERSION := 6
+const PROTOCOL_VERSION := 7
 const DEFAULT_PORT := 47600
 const HOST_PID := 1
 const COLORS := ["ff6b6b", "4dabf7", "51cf66", "fcc419", "cc5de8", "ff922b", "22b8cf", "f06595"]

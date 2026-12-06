@@ -245,6 +245,11 @@ class Editor:
 				can_edit = bool(m.get("can_edit", false))
 			"tx_comment":
 				comments[String(m.id)] = m
+			"tx_comment_move":
+				if comments.has(String(m.id)):
+					comments[String(m.id)]["offset"] = m.offset
+			"tx_comment_remove":
+				comments.erase(String(m.id))
 			"tx_op":
 				if client.is_own(String(m.by), session.my_uid, String(m.cid), int(m.cseq)):
 					client.server_ack()
@@ -298,6 +303,34 @@ func _test_text_docs() -> void:
 	b.send({"t": "tx_comment", "path": "res://s.gd", "id": "123456789abc", "text": "Check this line", "line": 0, "column": 0})
 	ok = await _pump(func(): return ea.comments.has("123456789abc"))
 	_expect(ok and host.docs.texts["res://s.gd"].rev == comment_rev and ea.text == eb.text, "script comments broadcast as UI-only data")
+	var new_offset := Vector2(48, 72)
+	b.send({"t": "tx_comment_move", "path": "res://s.gd", "id": "123456789abc", "offset": new_offset})
+	ok = await _pump(func():
+		return (
+			host.docs.texts["res://s.gd"].comments["123456789abc"].get("offset") == new_offset
+			and ea.comments["123456789abc"].get("offset") == new_offset
+			and eb.comments["123456789abc"].get("offset") == new_offset
+		)
+	)
+	_expect(ok, "the comment author's new bubble position is broadcast to everyone watching")
+	a.send({"t": "tx_comment_move", "path": "res://s.gd", "id": "123456789abc", "offset": Vector2(10, 10)})
+	ok = await _pump(func():
+		return (
+			host.docs.texts["res://s.gd"].comments["123456789abc"].get("offset") == Vector2(10, 10)
+				and ea.comments["123456789abc"].get("offset") == Vector2(10, 10)
+				and eb.comments["123456789abc"].get("offset") == Vector2(10, 10)
+		)
+	)
+	_expect(ok, "any collaborator can reposition the shared bubble for everyone")
+	b.send({"t": "tx_comment_remove", "path": "res://s.gd", "id": "123456789abc"})
+	ok = await _pump(func():
+		return (
+			not host.docs.texts["res://s.gd"].comments.has("123456789abc")
+			and not ea.comments.has("123456789abc")
+			and not eb.comments.has("123456789abc")
+		)
+	)
+	_expect(ok, "deleting an authored comment removes it from the host and every viewer")
 	# Owner disconnects: another watcher must explicitly request control.
 	var epoch: String = eb.client.epoch
 	b.leave()

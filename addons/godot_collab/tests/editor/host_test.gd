@@ -144,9 +144,11 @@ func _scripts() -> void:
 	P.script_sync.process()
 	mark("host_cursor_selection_sent")
 	await wait_mark("client_cursor_selection_sent")
-	var cursor_ok: bool = await until(func(): return P.script_sync._remote_cursors.get(SCRIPT, {}).has(_client_pid), 10)
+	var cursor_ok: bool = await until(func():
+		return P.script_sync._remote_cursors.get(SCRIPT, {}).get(_client_pid, {}).get("selection", []).size() == 4
+	, 10)
 	var cursor_data: Dictionary = P.script_sync._remote_cursors.get(SCRIPT, {}).get(_client_pid, {})
-	check("remote_script_selection_arrived", cursor_ok and cursor_data.get("selection", []).size() == 4)
+	check("remote_script_selection_arrived", cursor_ok and cursor_data.get("selection", []).size() == 4, str(cursor_data.get("selection", [])))
 	check("remote_script_cursor_overlay_created", P.script_sync.trackers[SCRIPT].overlay.entries.size() == 1)
 	mark("host_cursor_selection_checked")
 	await wait_mark("client_cursor_selection_cleared")

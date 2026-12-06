@@ -21,6 +21,7 @@ signal comment_added(path: String, author: String, text: String)
 signal activity(text: String)
 
 const MAX_LIVE_CHARS := 600000
+const MAX_COMMENT_CHARS := 2000
 const DISK_WRITE_DELAY_MS := 800
 const EDITOR_MISSING_GRACE_MS := 2000
 const USER_INPUT_INTENT_TIMEOUT_MS := 300
@@ -31,6 +32,7 @@ const CURSOR_EXPIRE_MS := 5000
 class CursorOverlay:
 	extends Control
 	signal comment_remove_requested(comment_id: String)
+	signal comment_move_requested(comment_id: String, offset: Vector2)
 	var code: CodeEdit
 	var entries: Array = []
 	var comments: Array = []
@@ -111,11 +113,18 @@ class CursorOverlay:
 				continue
 			draw_rect(box, Color(0.04, 0.05, 0.07, 0.94))
 			draw_rect(box, Color.html(String(comment.get("color", "66ccff"))), false, 2.0)
-			var author := String(comment.get("name", "Teammate"))
-			var preview := String(comment.get("text", "")).replace("\n", " ")
-			if preview.length() > 80:
-				preview = preview.substr(0, 77) + "..."
-			draw_string(font, box.position + Vector2(7, 15), "%s: %s" % [author, preview], HORIZONTAL_ALIGNMENT_LEFT, box.size.x - 14.0, font_size, Color.WHITE)
+			var lines: PackedStringArray = _comment_lines(comment, box.size.x - 14.0)
+			var line_height := maxf(font.get_height(font_size), float(font_size + 2))
+			for i in lines.size():
+				draw_string(
+					font,
+					box.position + Vector2(7, 6 + line_height * (i + 1)),
+					lines[i],
+					HORIZONTAL_ALIGNMENT_LEFT,
+					-1,
+					font_size,
+					Color.WHITE
+				)
 
 	func _comment_box(comment: Dictionary) -> Rect2:
 		if not is_instance_valid(code):
@@ -125,31 +134,60 @@ class CursorOverlay:
 	func _comment_box_size(comment: Dictionary) -> Vector2:
 		var font := get_theme_default_font()
 		var font_size := get_theme_default_font_size()
-		var author := String(comment.get("name", "Teammate"))
-		var preview := String(comment.get("text", "")).replace("\n", " ")
-		if preview.length() > 80:
-			preview = preview.substr(0, 77) + "..."
-		var text := "%s: %s" % [author, preview]
-		var width := clampf(font.get_string_size(text, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x + 14.0, 80.0, 420.0)
-		return Vector2(width, 22)
+		var width := clampf(size.x - 16.0, 120.0, 360.0)
+		var lines := _comment_lines(comment, width - 14.0)
+		var line_height := maxf(font.get_height(font_size), float(font_size + 2))
+		return Vector2(width, line_height * lines.size() + 12.0)
+
+	func _comment_lines(comment: Dictionary, max_width: float) -> PackedStringArray:
+		var font := get_theme_default_font()
+		var font_size := get_theme_default_font_size()
+		var text := "%s: %s" % [
+			String(comment.get("name", "Teammate")),
+			String(comment.get("text", "")),
+		]
+		var lines := PackedStringArray()
+		for paragraph in text.split("\n", true):
+			var line := ""
+			for word in paragraph.split(" ", false):
+				var candidate := word if line.is_empty() else line + " " + word
+				if font.get_string_size(candidate, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x <= max_width:
+					line = candidate
+					continue
+				if not line.is_empty():
+					lines.append(line)
+					line = ""
+				var piece := ""
+				for i in word.length():
+					var character := word.substr(i, 1)
+					if not piece.is_empty() and font.get_string_size(piece + character, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x > max_width:
+						lines.append(piece)
+						piece = character
+					else:
+						piece += character
+				line = piece
+			lines.append(line)
+		return lines
 
 	func _layout_comment_boxes() -> Dictionary:
 		var ordered := comments.duplicate()
 		ordered.sort_custom(_comment_precedes)
-		var next_lane_by_line := {}
 		var boxes := {}
 		for comment in ordered:
 			if not _comment_anchor_visible(comment):
 				continue
-			var line := int(comment.get("line", 0))
-			var lane := maxi(
-				int(next_lane_by_line.get(line, 0)),
-				int(next_lane_by_line.get(line - 1, 0))
-			)
-			next_lane_by_line[line] = lane + 1
 			var cid := String(comment.get("id", ""))
-			var offset: Vector2 = comment_offsets.get(cid, Vector2(0, lane * 26))
-			boxes[cid] = Rect2(_comment_origin(comment) + offset, _comment_box_size(comment))
+			var automatic: bool = not comment_offsets.has(cid) and not comment.has("offset")
+			var offset: Vector2 = comment_offsets.get(cid, comment.get("offset", Vector2.ZERO))
+			var origin := _comment_origin(comment)
+			var box := Rect2(origin + offset, _comment_box_size(comment))
+			if automatic:
+				for previous in boxes.values():
+					var previous_box: Rect2 = previous
+					if box.grow(3.0).intersects(previous_box.grow(3.0)):
+						box.position.y = previous_box.end.y + 4.0
+						offset = box.position - origin
+			boxes[cid] = box
 		return boxes
 
 	func _comment_precedes(a: Dictionary, b: Dictionary) -> bool:
@@ -215,13 +253,19 @@ class CursorOverlay:
 						drag_origin = _comment_box(comment).position - _comment_origin(comment)
 						accept_event()
 				elif not dragging_comment.is_empty():
+					for comment in comments:
+						if String(comment.get("id", "")) == dragging_comment:
+							comment_move_requested.emit(
+								dragging_comment,
+								comment_offsets.get(dragging_comment, drag_origin)
+							)
+							break
 					dragging_comment = ""
 					accept_event()
 		elif event is InputEventMouseMotion and not dragging_comment.is_empty():
 			var motion := event as InputEventMouseMotion
 			for comment in comments:
 				if String(comment.get("id", "")) == dragging_comment:
-					var box := _comment_box(comment)
 					var origin := _comment_origin(comment)
 					var moved_position := origin + drag_origin + motion.position - drag_start
 					comment_offsets[dragging_comment] = moved_position - origin
@@ -375,7 +419,7 @@ func release_control(path: String) -> bool:
 
 func add_comment(path: String, text: String) -> bool:
 	var tr: STracker = trackers.get(path)
-	var cleaned := text.strip_edges().left(480)
+	var cleaned := text.strip_edges().left(MAX_COMMENT_CHARS)
 	if tr == null or not is_instance_valid(tr.code) or cleaned.is_empty() or not _online():
 		return false
 	var cid := Util.random_hex(6)
@@ -527,6 +571,7 @@ func _start(path: String, code: CodeEdit, external: bool) -> void:
 	tr.overlay.focus_mode = Control.FOCUS_NONE
 	tr.overlay.set_anchors_and_offsets_preset(Control.PRESET_FULL_RECT)
 	tr.overlay.comment_remove_requested.connect(_on_overlay_remove_comment.bind(path))
+	tr.overlay.comment_move_requested.connect(_on_overlay_move_comment.bind(path))
 	code.add_child(tr.overlay)
 	trackers[path] = tr
 	Log.info("text", "Live editing %s" % path)
@@ -715,6 +760,8 @@ func on_message(m: Dictionary) -> void:
 			_on_control(tr, m)
 		"tx_comment":
 			_on_comment(m)
+		"tx_comment_move":
+			_on_comment_moved(m)
 		"tx_comment_remove":
 			_on_comment_removed(m)
 		"tx_op":
@@ -1183,6 +1230,21 @@ func _on_comment(m: Dictionary) -> void:
 	comment_added.emit(path, String(m.get("name", "Teammate")), String(m.get("text", "")))
 
 
+func _on_comment_moved(m: Dictionary) -> void:
+	var path := String(m.get("path", ""))
+	var cid := String(m.get("id", ""))
+	var comments: Dictionary = _script_comments.get(path, {})
+	if not comments.has(cid) or not m.get("offset") is Vector2:
+		return
+	var comment: Dictionary = comments[cid]
+	comment["offset"] = m.offset
+	var tr: STracker = trackers.get(path)
+	if tr != null and is_instance_valid(tr.overlay):
+		tr.overlay.comment_offsets.erase(cid)
+	_script_comments[path] = comments
+	_update_cursor_overlay(path)
+
+
 func _on_comment_removed(m: Dictionary) -> void:
 	var path := String(m.get("path", ""))
 	var comments: Dictionary = _script_comments.get(path, {})
@@ -1198,8 +1260,24 @@ func remove_my_comment(path: String, cid: String) -> bool:
 	return _online() and session.send({"t": "tx_comment_remove", "path": path, "id": cid})
 
 
+func move_comment(path: String, cid: String, offset: Vector2) -> bool:
+	var comment: Dictionary = _script_comments.get(path, {}).get(cid, {})
+	if comment.is_empty():
+		return false
+	return _online() and session.send({
+		"t": "tx_comment_move",
+		"path": path,
+		"id": cid,
+		"offset": offset,
+	})
+
+
 func _on_overlay_remove_comment(cid: String, path: String) -> void:
 	remove_my_comment(path, cid)
+
+
+func _on_overlay_move_comment(cid: String, offset: Vector2, path: String) -> void:
+	move_comment(path, cid, offset)
 
 
 # --- host: keep files on disk in step with documents nobody has open here ---------------------------------------------------

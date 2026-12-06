@@ -438,6 +438,6 @@ func _process(_delta: float) -> void:
 	if now - _info_at > 1000:
 		_info_at = now
 		dock.set_info("%s\n%s\nfiles: %d known, %d held" % [scene_sync.status_text(), script_sync.status_text(), file_sync.base.size(), file_sync.conflicts.size()])
-	if scene_sync.has_remote_selections() and now - _overlay_at > 120:
+	if scene_sync.has_remote_3d_presence() and now - _overlay_at > 120:
 		_overlay_at = now
 		update_overlays()

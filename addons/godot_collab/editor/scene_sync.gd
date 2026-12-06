@@ -1030,6 +1030,21 @@ func has_remote_selections() -> bool:
 	return not remote_selections.is_empty()
 
 
+func has_remote_3d_presence() -> bool:
+	var tr := current_tracker()
+	if tr == null:
+		return false
+	if not _remote_selected_nodes(tr.path, tr.root).is_empty() or not remote_pings.get(tr.path, {}).is_empty():
+		return true
+	for pid in session.peers:
+		if int(pid) == int(session.my_pid):
+			continue
+		var peer: Dictionary = session.peers[pid]
+		if String(peer.get("scene", "")) == tr.path and bool(peer.get("view_3d", false)) and peer.get("camera") is Transform3D:
+			return true
+	return false
+
+
 func _remote_selected_nodes(path: String, root: Node) -> Array:
 	var out := []
 	for peer in remote_selections.get(path, {}).values():
@@ -1038,6 +1053,29 @@ func _remote_selected_nodes(path: String, root: Node) -> Array:
 			if node != null and (node == root or root.is_ancestor_of(node)):
 				out.append({"node": node, "name": String(peer.name), "color": peer.color})
 	return out
+
+
+func _selection_geometry_nodes(target: Node3D) -> Array[GeometryInstance3D]:
+	var geometries: Array[GeometryInstance3D] = []
+	if target is GeometryInstance3D:
+		geometries.append(target as GeometryInstance3D)
+	for child in target.find_children("*", "GeometryInstance3D", true, false):
+		if child is GeometryInstance3D:
+			geometries.append(child)
+	return geometries
+
+
+func _camera_frustum_corners(peer_camera: Transform3D) -> Array[Vector3]:
+	var forward := -peer_camera.basis.z.normalized()
+	var right := peer_camera.basis.x.normalized() * 0.7
+	var up := peer_camera.basis.y.normalized() * 0.45
+	var center := peer_camera.origin + forward * 2.0
+	return [
+		center - right - up,
+		center + right - up,
+		center + right + up,
+		center - right + up,
+	]
 
 
 func draw_remote_selection_2d(overlay: Control) -> void:
@@ -1085,27 +1123,43 @@ func draw_remote_selection_3d(overlay: Control) -> void:
 		if camera.is_position_behind(peer_camera.origin):
 			continue
 		var origin := camera.unproject_position(peer_camera.origin)
-		var forward := -peer_camera.basis.z.normalized()
-		var tip_world := peer_camera.origin + forward * 2.0
-		var tip := camera.unproject_position(tip_world) if not camera.is_position_behind(tip_world) else origin + Vector2(0, -18)
 		var peer_color: Color = session.peer_color(int(pid))
-		overlay.draw_line(origin, tip, peer_color, 3.0, true)
-		overlay.draw_circle(origin, 6.0, peer_color)
-		overlay.draw_arc(origin, 9.0, 0.0, TAU, 20, Color(peer_color, 0.8), 2.0, true)
-		overlay.draw_string(overlay.get_theme_default_font(), origin + Vector2(9, -8), session.peer_name(int(pid)), HORIZONTAL_ALIGNMENT_LEFT, -1, overlay.get_theme_default_font_size(), peer_color)
+		var corners := _camera_frustum_corners(peer_camera)
+		var projected_corners: Array[Vector2] = []
+		for corner in corners:
+			if camera.is_position_behind(corner):
+				projected_corners.append(Vector2(-1, -1))
+				continue
+			var projected := camera.unproject_position(corner)
+			projected_corners.append(projected)
+			overlay.draw_line(origin, projected, peer_color, 2.5, true)
+		for i in projected_corners.size():
+			var a := projected_corners[i]
+			var b := projected_corners[(i + 1) % projected_corners.size()]
+			if a.x >= 0 and b.x >= 0:
+				overlay.draw_line(a, b, peer_color, 2.5, true)
+		overlay.draw_circle(origin, 8.0, Color(0.02, 0.03, 0.05, 0.95))
+		overlay.draw_circle(origin, 5.0, peer_color)
+		var font := overlay.get_theme_default_font()
+		var font_size := overlay.get_theme_default_font_size()
+		var label := "%s's camera" % session.peer_name(int(pid))
+		var label_width := font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x + 12.0
+		var label_rect := Rect2(origin + Vector2(12, -font.get_height(font_size) - 12), Vector2(label_width, font.get_height(font_size) + 8.0))
+		overlay.draw_rect(label_rect, Color(0.02, 0.03, 0.05, 0.9))
+		overlay.draw_rect(label_rect, peer_color, false, 2.0)
+		overlay.draw_string(font, label_rect.position + Vector2(6, font.get_ascent(font_size) + 3), label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color.WHITE)
 	for entry in _remote_selected_nodes(tr.path, tr.root):
 		var node: Node = entry.node
 		if not node is Node3D:
 			continue
 		var target := node as Node3D
 		var points: Array[Vector2] = []
-		if target is GeometryInstance3D:
-			var geometry := target as GeometryInstance3D
+		for geometry in _selection_geometry_nodes(target):
 			var bounds := geometry.get_aabb()
 			for x in [bounds.position.x, bounds.end.x]:
 				for y in [bounds.position.y, bounds.end.y]:
 					for z in [bounds.position.z, bounds.end.z]:
-						var world := target.global_transform * Vector3(x, y, z)
+						var world := geometry.global_transform * Vector3(x, y, z)
 						if not camera.is_position_behind(world):
 							points.append(camera.unproject_position(world))
 		if points.is_empty() and not camera.is_position_behind(target.global_position):
@@ -1124,8 +1178,17 @@ func draw_remote_selection_3d(overlay: Control) -> void:
 			bottom = maxf(bottom, point.y)
 		var rect := Rect2(Vector2(left, top), Vector2(maxf(8.0, right - left), maxf(8.0, bottom - top)))
 		var color: Color = entry.color
-		overlay.draw_rect(rect, color, false, 2.0)
-		overlay.draw_string(overlay.get_theme_default_font(), rect.position + Vector2(2, -4), String(entry.name), HORIZONTAL_ALIGNMENT_LEFT, -1, overlay.get_theme_default_font_size(), color)
+		var fill := Color(color.r, color.g, color.b, 0.12)
+		overlay.draw_rect(rect, fill, true)
+		overlay.draw_rect(rect, color, false, 3.0)
+		var font := overlay.get_theme_default_font()
+		var font_size := overlay.get_theme_default_font_size()
+		var label := String(entry.name)
+		var label_size := Vector2(font.get_string_size(label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size).x + 12.0, font.get_height(font_size) + 8.0)
+		var label_rect := Rect2(rect.position - Vector2(0, label_size.y), label_size)
+		overlay.draw_rect(label_rect, Color(0.02, 0.03, 0.05, 0.9))
+		overlay.draw_rect(label_rect, color, false, 2.0)
+		overlay.draw_string(font, label_rect.position + Vector2(6, font.get_ascent(font_size) + 3), label, HORIZONTAL_ALIGNMENT_LEFT, -1, font_size, Color.WHITE)
 	for ping in remote_pings.get(tr.path, {}).values():
 		var point3: Vector3 = ping.point
 		if camera.is_position_behind(point3):

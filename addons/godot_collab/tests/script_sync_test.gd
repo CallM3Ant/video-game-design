@@ -236,7 +236,13 @@ func _scenario_comment_anchors_and_bubbles() -> void:
 	var second_box := overlay._comment_box(second_comment)
 	var box_before := overlay._comment_box(comment)
 	_expect(absf(second_box.position.y - box_before.position.y) >= 26.0, "comments on the same line are stacked instead of covering one another")
+	var long_comment := comment.duplicate()
+	long_comment["text"] = "note ".repeat(100).strip_edges()
+	var long_lines := overlay._comment_lines(long_comment, 120.0)
+	_expect(long_lines.size() > 1 and " ".join(long_lines).ends_with("note"), "long comments wrap into a box without truncating their text")
 	var start := box_before.position + Vector2(8, 8)
+	var move_events: Array = []
+	overlay.comment_move_requested.connect(func(cid: String, offset: Vector2): move_events.append([cid, offset]))
 	var press := InputEventMouseButton.new()
 	press.button_index = MOUSE_BUTTON_LEFT
 	press.pressed = true
@@ -251,6 +257,7 @@ func _scenario_comment_anchors_and_bubbles() -> void:
 	overlay._gui_input(release)
 	var box_after := overlay._comment_box(comment)
 	_expect(box_after.position.distance_to(box_before.position + Vector2(30, 20)) < 1.0, "comment bubble can be dragged without moving its line anchor")
+	_expect(move_events.size() == 1 and move_events[0][0] == "comment-1" and move_events[0][1] == overlay.comment_offsets["comment-1"], "releasing a dragged bubble requests a synchronized position update")
 	var saved_offset: Vector2 = overlay.comment_offsets["comment-1"]
 	comment.line = 1
 	var repositioned := overlay._comment_box(comment)
