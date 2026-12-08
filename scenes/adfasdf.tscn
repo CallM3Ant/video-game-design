@@ -1,6 +1,6 @@
 [gd_scene format=3 uid="uid://db87pl4fn7c5e"]
 
-[ext_resource type="Script" uid="uid://c4dppeaemtmlk" path="res://scripts/player.gd" id="1_egd12"]
+[ext_resource type="Script" uid="uid://bfehteyeph22m" path="res://scripts/player.gd" id="1_egd12"]
 
 [sub_resource type="CapsuleShape3D" id="CapsuleShape3D_3fx78"]
 
@@ -60,7 +60,7 @@ transform = Transform3D(0.77264315, -0.4761588, -0.41987672, 0.5020451, 0.863095
 size = Vector3(8.329102, 4.227539, 6)
 
 [node name="GentleRampTest4" type="CSGBox3D" parent="GymContainer" unique_id=1319872310]
-transform = Transform3D(0.11165118, -0.12767902, -0.98551136, 0.5020451, 0.8630952, -0.054941215, 0.8576047, -0.4886369, 0.16046587, 3.0755463, -0.81051797, -5.0961704)
+transform = Transform3D(0.11165118, -0.12767902, -0.98551136, 0.5020451, 0.8630952, -0.054941215, 0.8576047, -0.4886369, 0.16046587, 3.0755463, -1.263089, -5.0961704)
 size = Vector3(8.329102, 4.227539, 6)
 
 [node name="GentleRampTest5" type="CSGBox3D" parent="GymContainer" unique_id=918333963]

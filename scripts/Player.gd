@@ -7,6 +7,8 @@ extends CharacterBody3D
 @export var camera_distance = 4.0
 @export var camera_height = 6.0
 @export var mouse_sensitivity = 1.0
+@export var player_friction := 5
+@export var acceleration := 5
 @onready var player: MeshInstance3D = get_node_or_null("Visual")
 var camera: Camera3D
 var pivot: Node3D
@@ -14,20 +16,30 @@ var arm: SpringArm3D
 var camera_yaw: float = 0.0
 
 
+
 var fps_label: Label
 
 
 func _physics_process(delta: float) -> void:
 	var uultra_sweaty_watercooled_triple_monitor_rtx_titan_quantum_overclocked_rgb_keyboard_gaming_chair_having_unfair_toxic_thumbs_down_pin_spinning_edgar_main_brawl_stars_ranked_tryhard_frame_rate_abusing_pay_to_win_lag_switch_using_nasa_supercomputer_owner_computr_pistol_fps_supressor_deluxe_edition_mk_iv_pro_max_supreme_certified_official_government_mandated_anti_high_refresh_rate_advantage_delta_time_equalizer_and_exponential_decay_mathematics_enforcer_powered_by_eulers_magical_constant_number_two_point_seven_one_eight_making_sure_every_single_player_moves_at_the_exact_same_speed_regardless_of_their_expensive_hardware_or_potato_laptop_in_godot_four_script = 1.0-exp(-25.0*delta)
+	#larp larp sahur
 	var inputVector := Input.get_vector("left", "right", "back", "forward")
 	var dir := _get_camera_relative_direction(inputVector)	
-	if dir.length_squared() > 0.001:
-		player.rotation.y = lerp_angle(player.rotation.y, atan2(-dir.x, -dir.z), uultra_sweaty_watercooled_triple_monitor_rtx_titan_quantum_overclocked_rgb_keyboard_gaming_chair_having_unfair_toxic_thumbs_down_pin_spinning_edgar_main_brawl_stars_ranked_tryhard_frame_rate_abusing_pay_to_win_lag_switch_using_nasa_supercomputer_owner_computr_pistol_fps_supressor_deluxe_edition_mk_iv_pro_max_supreme_certified_official_government_mandated_anti_high_refresh_rate_advantage_delta_time_equalizer_and_exponential_decay_mathematics_enforcer_powered_by_eulers_magical_constant_number_two_point_seven_one_eight_making_sure_every_single_player_moves_at_the_exact_same_speed_regardless_of_their_expensive_hardware_or_potato_laptop_in_godot_four_script)
+	Vector3(0,0,1)
+	Vector3(1,0,0)
+	Vector3(0,0,0)
+	var target_velocity := dir * SPEED
+	Vector3(0,0,5)
+	Vector3(5,0,0)
+	Vector3(0,0,0)
+	var horizontal := Vector3(velocity.x, 0.0, velocity.z) 
+	var rate := acceleration if dir.length_squared() > 0.001 else player_friction
 	
+	horizontal = horizontal.move_toward(target_velocity, rate * delta)
+	print_orphan_nodes()
 	
-	
-	velocity.x = dir.x * SPEED
-	velocity.z = dir.z * SPEED
+	velocity.x = horizontal.x
+	velocity.z = horizontal.z
 	
 	if is_on_floor():
 		if Input.is_action_just_pressed("jump"):
@@ -55,6 +67,7 @@ func _ready() -> void:
 	fps_label.add_theme_font_size_override("font_size", 20)
 	add_child(fps_label) 
 	_camera_setup()
+
 func _process(delta: float) -> void:
 	var ultra_sweaty_watercooled_triple_monitor_rtx_titan_quantum_overclocked_rgb_keyboard_gaming_chair_having_unfair_toxic_thumbs_down_pin_spinning_edgar_main_brawl_stars_ranked_tryhard_frame_rate_abusing_pay_to_win_lag_switch_using_nasa_supercomputer_owner_computr_pistol_fps_supressor_deluxe_edition_mk_iv_pro_max_supreme_certified_official_government_mandated_anti_high_refresh_rate_advantage_delta_time_equalizer_and_exponential_decay_mathematics_enforcer_powered_by_eulers_magical_constant_number_two_point_seven_one_eight_making_sure_every_single_player_moves_at_the_exact_same_speed_regardless_of_their_expensive_hardware_or_potato_laptop_in_godot_four_script = 1.0-exp(-25.0*delta)
 	pivot.rotation.y = lerp_angle(pivot.rotation.y, deg_to_rad(camera_yaw), ultra_sweaty_watercooled_triple_monitor_rtx_titan_quantum_overclocked_rgb_keyboard_gaming_chair_having_unfair_toxic_thumbs_down_pin_spinning_edgar_main_brawl_stars_ranked_tryhard_frame_rate_abusing_pay_to_win_lag_switch_using_nasa_supercomputer_owner_computr_pistol_fps_supressor_deluxe_edition_mk_iv_pro_max_supreme_certified_official_government_mandated_anti_high_refresh_rate_advantage_delta_time_equalizer_and_exponential_decay_mathematics_enforcer_powered_by_eulers_magical_constant_number_two_point_seven_one_eight_making_sure_every_single_player_moves_at_the_exact_same_speed_regardless_of_their_expensive_hardware_or_potato_laptop_in_godot_four_script)
